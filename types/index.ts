@@ -77,3 +77,13 @@ export interface BackupPayload {
   }[];
   millPaymentSettings: Record<string, MillPaymentSettings | null>;
 }
+
+// ─── Farmer Profile ──────────────────────────────────────────────────────────
+
+export interface FarmerProfile {
+  name: string;
+  fatherName?: string;
+  farmer_code: string;
+  society?: string;
+  phone?: string;
+}

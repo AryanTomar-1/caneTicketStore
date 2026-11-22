@@ -1,4 +1,4 @@
-import React, { useState, useRef, useCallback, useEffect } from 'react';
+import React, { useState, useRef, useCallback, useEffect, useMemo } from 'react';
 import {
   View,
   Text,
@@ -8,11 +8,11 @@ import {
   ScrollView,
   Alert,
   ActivityIndicator,
-  KeyboardAvoidingView,
   Platform,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
+import { ExpoSpeechRecognitionModule, useSpeechRecognitionEvent } from 'expo-speech-recognition';
 
 import {
   getTicketByFarmer_code,
@@ -26,8 +26,8 @@ import { BatchSlipItem, RecentFarmer, Ticket } from '../types';
 import { useSeason } from '../context/SeasonContext';
 import { useBackup } from '../context/BackupContext';
 import { useKeyboard } from '../hooks/useKeyboard';
+import { Colors, Shadows } from '../constants/theme';
 
-// Unique ID helper for staged slips
 const localId = () => Math.random().toString(36).slice(2);
 
 interface BatchEntryProps {
@@ -36,7 +36,7 @@ interface BatchEntryProps {
 
 export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
   const { selectedSeason } = useSeason();
-  const { enqueueSave } = useBackup();
+  const { enqueueSave, syncState } = useBackup();
 
   // ── Farmer Master (Entered ONCE for the batch) ─────────────────────────────
   const [farmerCode, setFarmerCode] = useState('');
@@ -45,11 +45,13 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
   const [farmerLookupDone, setFarmerLookupDone] = useState(false);
   const [isLookingUp, setIsLookingUp] = useState(false);
   const [farmerError, setFarmerError] = useState('');
+  const [isFarmerSectionExpanded, setIsFarmerSectionExpanded] = useState(true);
 
   // ── Recent farmers ────────────────────────────────────────────────────────
   const [recentFarmers, setRecentFarmers] = useState<RecentFarmer[]>([]);
 
   // ── Slip Sub-Form (Added multiple times) ───────────────────────────────────
+  const [editingSlipId, setEditingSlipId] = useState<string | null>(null);
   const [slipDate, setSlipDate] = useState(todayFormatted());
   const [ownerType, setOwnerType] = useState<'self' | 'other' | null>('self');
   const [ownerName, setOwnerName] = useState('');
@@ -59,15 +61,17 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
   // ── Staged Slips List ─────────────────────────────────────────────────────
   const [stagedSlips, setStagedSlips] = useState<BatchSlipItem[]>([]);
 
+  // ── Voice state ───────────────────────────────────────────────────────────
+  const [isVoiceListening, setIsVoiceListening] = useState(false);
+  const [activeVoiceTarget, setActiveVoiceTarget] = useState<'general' | 'name' | 'fatherName' | 'comment' | null>(null);
+  const [voiceToast, setVoiceToast] = useState<string | null>(null);
+
   // ── Loading & Success ─────────────────────────────────────────────────────
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [savedSuccess, setSavedSuccess] = useState(false);
 
   const { keyboardHeight } = useKeyboard();
   const scrollRef = useRef<ScrollView>(null);
-
-  const nameRef = useRef<TextInput>(null);
-  const fatherRef = useRef<TextInput>(null);
   const qtyRef = useRef<TextInput>(null);
 
   useEffect(() => {
@@ -94,47 +98,57 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
           const found = tickets.find((t: Ticket) => t.name === uniqueNames[0])!;
           setFarmerName(found.name);
           setFatherName(found.fatherName);
+          setIsFarmerSectionExpanded(false);
           await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
         }
       }
     } catch {
-      // Silently ignore — user can fill manually
+      // Ignore
     } finally {
       setIsLookingUp(false);
       setFarmerLookupDone(true);
     }
   }, [farmerCode, farmerLookupDone]);
 
-  // ── Apply recent farmer to master fields ──────────────────────────────────
   const applyRecentFarmer = (farmer: RecentFarmer) => {
     setFarmerCode(farmer.farmer_code);
     setFarmerName(farmer.name);
     setFatherName(farmer.fatherName);
     setFarmerLookupDone(true);
     setFarmerError('');
+    setIsFarmerSectionExpanded(false);
     Haptics.selectionAsync();
     qtyRef.current?.focus();
   };
 
-  // ── Validate farmer master fields ─────────────────────────────────────────
+  const handleResetFarmer = () => {
+    setFarmerCode('');
+    setFarmerName('');
+    setFatherName('');
+    setFarmerLookupDone(false);
+    setIsFarmerSectionExpanded(true);
+  };
+
   const validateFarmer = (): boolean => {
     if (!farmerCode.trim()) {
       setFarmerError('किसान कोड आवश्यक है।');
+      setIsFarmerSectionExpanded(true);
       return false;
     }
     if (!farmerName.trim()) {
       setFarmerError('किसान का नाम आवश्यक है।');
+      setIsFarmerSectionExpanded(true);
       return false;
     }
     if (!fatherName.trim()) {
       setFarmerError('पिता का नाम आवश्यक है।');
+      setIsFarmerSectionExpanded(true);
       return false;
     }
     setFarmerError('');
     return true;
   };
 
-  // ── Date input & validation ───────────────────────────────────────────────
   const handleDateChange = (text: string) => {
     if (text.length < slipDate.length) {
       const stripped = text.endsWith('/') ? text.slice(0, -1) : text;
@@ -160,18 +174,110 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
     return null;
   };
 
-  // ── Add Slip to Staged List ───────────────────────────────────────────────
+  // ── Voice Input Parsing for Batch Mode ─────────────────────────────────────
+  useSpeechRecognitionEvent('start', () => setIsVoiceListening(true));
+  useSpeechRecognitionEvent('end', () => {
+    setIsVoiceListening(false);
+    setActiveVoiceTarget(null);
+  });
+  useSpeechRecognitionEvent('result', event => {
+    const text = event.results[0]?.transcript ?? '';
+    if (!text) return;
+
+    if (activeVoiceTarget === 'name') {
+      const clean = sanitizeName(text);
+      setFarmerName(clean);
+      setFarmerError('');
+      setVoiceToast(`नाम: "${clean}"`);
+      setTimeout(() => setVoiceToast(null), 3000);
+      return;
+    }
+
+    if (activeVoiceTarget === 'fatherName') {
+      const clean = sanitizeName(text);
+      setFatherName(clean);
+      setFarmerError('');
+      setVoiceToast(`पिता: "${clean}"`);
+      setTimeout(() => setVoiceToast(null), 3000);
+      return;
+    }
+
+    if (activeVoiceTarget === 'comment') {
+      const clean = sanitizeComment(text);
+      setComment(clean);
+      setVoiceToast(`टिप्पणी: "${clean}"`);
+      setTimeout(() => setVoiceToast(null), 3000);
+      return;
+    }
+
+    // 1. Try to extract quantity (e.g. "40.60" or "40 क्विंटल" or "पैंतालीस")
+    const qtyMatch = text.match(/(\d+(?:\.\d+)?)\s*(?:क्विंटल|quintal)?/i);
+    if (qtyMatch && qtyMatch[1]) {
+      setQuantity(qtyMatch[1]);
+    }
+
+    // 2. Owner extraction
+    if (text.includes('मेरा') || text.includes('खुद')) {
+      setOwnerType('self');
+      setOwnerName('');
+    } else if (text.includes('अन्य') || text.includes('दूसरे')) {
+      setOwnerType('other');
+    }
+
+    // 3. Date extraction
+    if (text.includes('आज')) {
+      setSlipDate(todayFormatted());
+    } else if (text.includes('कल')) {
+      setSlipDate(yesterdayFormatted());
+    }
+
+    setVoiceToast(`सुना: "${text}"`);
+    setTimeout(() => setVoiceToast(null), 3000);
+  });
+  useSpeechRecognitionEvent('error', () => {
+    setIsVoiceListening(false);
+    setActiveVoiceTarget(null);
+  });
+
+  const startVoiceForField = async (target: 'general' | 'name' | 'fatherName' | 'comment') => {
+    if (isVoiceListening && activeVoiceTarget === target) {
+      ExpoSpeechRecognitionModule.stop();
+      setIsVoiceListening(false);
+      setActiveVoiceTarget(null);
+      return;
+    }
+    try {
+      const { granted } = await ExpoSpeechRecognitionModule.requestPermissionsAsync();
+      if (!granted) {
+        Alert.alert(
+          'माइक्रोफ़ोन अनुमति आवश्यक है',
+          'बोलकर दर्ज करने के लिए माइक्रोफ़ोन की अनुमति चाहिए। कृपया अपने फ़ोन की सेटिंग्स में जाकर Smart Kissan को माइक्रोफ़ोन अनुमति दें।'
+        );
+        return;
+      }
+      setActiveVoiceTarget(target);
+      setIsVoiceListening(true);
+      await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      ExpoSpeechRecognitionModule.start({ lang: 'hi-IN', interimResults: true });
+    } catch (e) {
+      console.warn('Voice recognition error:', e);
+      setIsVoiceListening(false);
+      setActiveVoiceTarget(null);
+    }
+  };
+
+  const handleToggleVoice = () => startVoiceForField('general');
+
+  // ── Add or Update Slip ─────────────────────────────────────────────────────
   const handleAddSlip = async () => {
     if (!validateFarmer()) return;
 
-    // Validate date
     const dateErr = validateDateForSeason(slipDate);
     if (dateErr) {
       Alert.alert('तारीख त्रुटि', dateErr);
       return;
     }
 
-    // Validate owner
     const caneOwner = ownerType === 'self' ? 'मेरा गन्ना' : ownerName.trim();
     if (!ownerType) {
       Alert.alert('मालिक चुनें', 'कृपया गन्ना मालिक का विकल्प चुनें।');
@@ -182,7 +288,6 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
       return;
     }
 
-    // Validate quantity
     const qty = parseFloat(quantity);
     if (!quantity.trim() || isNaN(qty) || qty <= 0) {
       Alert.alert('मात्रा त्रुटि', 'कृपया सही मात्रा दर्ज करें (0 से अधिक संख्या)।');
@@ -192,49 +297,87 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
     // Duplicate check
     const dup = await checkDuplicate(farmerName.trim(), slipDate);
     const alreadyInBatch = stagedSlips.some(
-      s => s.date === slipDate && s.caneOwner === caneOwner
+      s => s.id !== editingSlipId && s.date === slipDate && s.caneOwner === caneOwner
     );
 
-    const addSlipItem = () => {
-      setStagedSlips(prev => [
-        ...prev,
-        {
-          id: localId(),
-          date: slipDate,
-          caneOwner,
-          quantity: quantity.trim(),
-          comment: comment.trim(),
-        },
-      ]);
-      // Reset only the slip sub-form (Keep farmer master intact!)
+    const applyAddOrUpdate = () => {
+      if (editingSlipId) {
+        setStagedSlips(prev =>
+          prev.map(s =>
+            s.id === editingSlipId
+              ? {
+                  ...s,
+                  date: slipDate,
+                  caneOwner,
+                  quantity: quantity.trim(),
+                  comment: comment.trim(),
+                }
+              : s
+          )
+        );
+        setEditingSlipId(null);
+      } else {
+        setStagedSlips(prev => [
+          ...prev,
+          {
+            id: localId(),
+            date: slipDate,
+            caneOwner,
+            quantity: quantity.trim(),
+            comment: comment.trim(),
+          },
+        ]);
+      }
+
+      // Reset sub-form
       setSlipDate(todayFormatted());
       setOwnerType('self');
       setOwnerName('');
       setQuantity('');
       setComment('');
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      qtyRef.current?.focus();
     };
 
     if (dup || alreadyInBatch) {
       const why = dup
-        ? `"${farmerName.trim()}" का ${slipDate} को रिकॉर्ड पहले से मौजूद है।`
-        : `इस बैच में ${slipDate} की पर्ची पहले से है।`;
-      Alert.alert('डुप्लीकेट पर्ची?', `${why}\nक्या फिर भी जोड़ना चाहते हैं?`, [
+        ? `किसान "${farmerName.trim()}" का ${slipDate} को रिकॉर्ड पहले से मौजूद है।`
+        : `इस बैच में ${slipDate} की पर्ची पहले से जोड़ी गई है।`;
+      Alert.alert('डुप्लीकेट पर्ची की चेतावनी', `${why}\nक्या आप फिर भी इसे जोड़ना चाहते हैं?`, [
         { text: 'रद्द करें', style: 'cancel' },
-        { text: 'जोड़ें', onPress: addSlipItem },
+        { text: editingSlipId ? 'अपडेट करें' : 'फिर भी जोड़ें', onPress: applyAddOrUpdate },
       ]);
     } else {
-      addSlipItem();
+      applyAddOrUpdate();
     }
+  };
+
+  const handleEditSlip = (slip: BatchSlipItem) => {
+    setEditingSlipId(slip.id);
+    setSlipDate(slip.date);
+    if (slip.caneOwner === 'मेरा गन्ना') {
+      setOwnerType('self');
+      setOwnerName('');
+    } else {
+      setOwnerType('other');
+      setOwnerName(slip.caneOwner);
+    }
+    setQuantity(slip.quantity);
+    setComment(slip.comment || '');
+    scrollRef.current?.scrollTo({ y: 350, animated: true });
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
   };
 
   const removeSlip = (id: string) => {
     setStagedSlips(prev => prev.filter(s => s.id !== id));
+    if (editingSlipId === id) {
+      setEditingSlipId(null);
+      setQuantity('');
+      setComment('');
+    }
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
   };
 
-  // ── Submit All Staged Slips (Directly save in one click) ──────────────────
+  // ── Submit All Staged Slips ────────────────────────────────────────────────
   const handleSubmitAll = async () => {
     if (isSubmitting) return;
     if (!validateFarmer()) return;
@@ -243,10 +386,6 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
       return;
     }
 
-    await performSubmit();
-  };
-
-  const performSubmit = async () => {
     setIsSubmitting(true);
     try {
       const savedTickets = await saveBatchTickets({
@@ -267,19 +406,23 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
 
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       setSavedSuccess(true);
-      // Reset all form state
+
+      // Reset
       setFarmerCode('');
       setFarmerName('');
       setFatherName('');
       setFarmerLookupDone(false);
       setFarmerError('');
+      setIsFarmerSectionExpanded(true);
       setStagedSlips([]);
       setSlipDate(todayFormatted());
       setOwnerType('self');
       setOwnerName('');
       setQuantity('');
       setComment('');
+      setEditingSlipId(null);
       await loadRecentFarmers();
+
       setTimeout(() => {
         setSavedSuccess(false);
         onSaved();
@@ -292,440 +435,817 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
     }
   };
 
-  const totalQty = stagedSlips.reduce((s, slip) => s + (parseFloat(slip.quantity) || 0), 0);
+  const totalQty = useMemo(
+    () => stagedSlips.reduce((s, slip) => s + (parseFloat(slip.quantity) || 0), 0),
+    [stagedSlips]
+  );
+  const avgQty = useMemo(
+    () => (stagedSlips.length > 0 ? totalQty / stagedSlips.length : 0),
+    [stagedSlips, totalQty]
+  );
+
+  const isFarmerSelected = Boolean(farmerCode.trim() && farmerName.trim() && !isFarmerSectionExpanded);
 
   return (
-    <View style={{ flex: 1 }}>
-      <ScrollView
-        ref={scrollRef}
-        style={styles.container}
-        contentContainerStyle={[
-          styles.content,
-          { paddingBottom: keyboardHeight > 0 ? keyboardHeight + 80 : 40 }
-        ]}
-        keyboardShouldPersistTaps="handled"
-        automaticallyAdjustKeyboardInsets={Platform.OS === 'ios'}
-        showsVerticalScrollIndicator={false}
-      >
-        {/* Success Banner */}
-        {savedSuccess && (
-          <View style={styles.successBanner}>
-            <Ionicons name="checkmark-circle" size={20} color="#fff" />
-            <Text style={styles.successText}>✅ सभी पर्चियां सफलतापूर्वक सेव हो गईं!</Text>
-          </View>
-        )}
+    <ScrollView
+      ref={scrollRef}
+      style={styles.container}
+      contentContainerStyle={[
+        styles.content,
+        { paddingBottom: keyboardHeight > 0 ? keyboardHeight + 80 : 60 },
+      ]}
+      keyboardShouldPersistTaps="handled"
+      automaticallyAdjustKeyboardInsets={Platform.OS === 'ios'}
+      showsVerticalScrollIndicator={false}
+    >
+      {/* Success Notification Banner */}
+      {savedSuccess && (
+        <View style={styles.successBanner}>
+          <Ionicons name="checkmark-circle" size={22} color="#FFFFFF" />
+          <Text style={styles.successText}>सभी पर्चियां सफलतापूर्वक सेव हो गईं!</Text>
+        </View>
+      )}
 
-        {/* ── 1. Recent Farmers (Quick Autofill Master) ── */}
-        {recentFarmers.length > 0 && (
-          <View style={styles.recentBox}>
-            <Text style={styles.recentTitle}>
-              <Ionicons name="time-outline" size={12} color="#f0a500" /> हाल के किसान — टैप करके चुनें:
-            </Text>
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.recentScroll}>
-              {recentFarmers.map(f => (
-                <TouchableOpacity
-                  key={f.farmer_code}
-                  style={styles.recentChip}
-                  onPress={() => applyRecentFarmer(f)}
-                  activeOpacity={0.7}
-                >
-                  <Text style={styles.recentChipCode}>{f.farmer_code}</Text>
-                  <Text style={styles.recentChipName} numberOfLines={1}>{f.name}</Text>
-                </TouchableOpacity>
-              ))}
-            </ScrollView>
-          </View>
-        )}
+      {/* Voice feedback toast */}
+      {voiceToast && (
+        <View style={styles.voiceToast}>
+          <Ionicons name="mic" size={16} color="#78350F" />
+          <Text style={styles.voiceToastText}>{voiceToast}</Text>
+        </View>
+      )}
 
-        {/* ── 2. Farmer Master Section (ENTERED ONCE) ── */}
-        <View style={styles.sectionCard}>
-          <View style={styles.sectionHeaderRow}>
-            <View style={styles.sectionHeaderLeft}>
-              <View style={[styles.sectionIconCircle, { backgroundColor: 'rgba(240,165,0,0.12)' }]}>
-                <Ionicons name="person" size={16} color="#f0a500" />
-              </View>
-              <Text style={styles.sectionTitle}>किसान जानकारी (एक बार भरें)</Text>
+      {/* ── 1. FARMER MASTER SECTION ── */}
+      <View style={styles.card}>
+        <View style={styles.cardHeader}>
+          <View style={styles.cardHeaderLeft}>
+            <View style={styles.farmerIconCircle}>
+              <Ionicons name="person" size={16} color="#15803D" />
             </View>
-            {farmerName && fatherName ? (
-              <View style={styles.checkedPill}>
-                <Ionicons name="checkmark-circle" size={12} color="#22c55e" />
-                <Text style={styles.checkedPillText}>तय है</Text>
-              </View>
-            ) : null}
+            <Text style={styles.cardTitle}>किसान विवरण (एक बार चुनें)</Text>
           </View>
-
-          {/* Code & Name Row */}
-          <View style={styles.rowDouble}>
-            <View style={{ flex: 1.1 }}>
-              <Text style={styles.fieldLabel}>किसान कोड / Code</Text>
-              <TextInput
-                style={styles.inputField}
-                value={farmerCode}
-                onChangeText={v => {
-                  setFarmerCode(sanitizeFarmerCode(v));
-                  setFarmerLookupDone(false);
-                  setFarmerError('');
-                }}
-                onBlur={handleCodeBlur}
-                placeholder="जैसे: 08"
-                placeholderTextColor="#475569"
-                keyboardType="default"
-                maxLength={20}
-                returnKeyType="next"
-                onSubmitEditing={() => nameRef.current?.focus()}
-              />
-              {isLookingUp && (
-                <View style={styles.lookupIndicator}>
-                  <ActivityIndicator size="small" color="#f0a500" />
-                  <Text style={styles.lookupText}>खोज रहे हैं...</Text>
-                </View>
-              )}
-            </View>
-
-            <View style={{ flex: 2 }}>
-              <Text style={styles.fieldLabel}>नाम / Name</Text>
-              <TextInput
-                ref={nameRef}
-                style={styles.inputField}
-                value={farmerName}
-                onChangeText={v => { setFarmerName(sanitizeName(v)); setFarmerError(''); }}
-                placeholder="किसान का नाम"
-                placeholderTextColor="#475569"
-                autoCorrect={false}
-                maxLength={50}
-                returnKeyType="next"
-                onSubmitEditing={() => fatherRef.current?.focus()}
-              />
-            </View>
-          </View>
-
-          {/* Father Name */}
-          <View style={{ marginTop: 8 }}>
-            <Text style={styles.fieldLabel}>पिता का नाम / Father Name</Text>
-            <TextInput
-              ref={fatherRef}
-              style={styles.inputField}
-              value={fatherName}
-              onChangeText={v => { setFatherName(sanitizeName(v)); setFarmerError(''); }}
-              onFocus={() => {
-                setTimeout(() => scrollRef.current?.scrollTo({ y: 120, animated: true }), 120);
-              }}
-              placeholder="पिता का नाम"
-              placeholderTextColor="#475569"
-              autoCorrect={false}
-              maxLength={50}
-              returnKeyType="done"
-            />
-          </View>
-
-          {!!farmerError && (
-            <View style={styles.errorBox}>
-              <Ionicons name="warning-outline" size={13} color="#ef4444" />
-              <Text style={styles.errorText}>{farmerError}</Text>
+          {isFarmerSelected ? (
+            <TouchableOpacity onPress={handleResetFarmer} style={styles.changeBtn}>
+              <Ionicons name="swap-horizontal" size={14} color="#15803D" />
+              <Text style={styles.changeBtnText}>बदलें</Text>
+            </TouchableOpacity>
+          ) : (
+            <View style={styles.badgeRequired}>
+              <Text style={styles.badgeRequiredText}>अनिवार्य</Text>
             </View>
           )}
         </View>
 
-        {/* ── 3. Slip Sub-Form (ADDED MULTIPLE TIMES) ── */}
-        <View style={[styles.sectionCard, styles.slipSectionCard]}>
-          <View style={styles.sectionHeaderRow}>
-            <View style={styles.sectionHeaderLeft}>
-              <View style={[styles.sectionIconCircle, { backgroundColor: 'rgba(34,197,94,0.12)' }]}>
-                <Ionicons name="add-circle" size={16} color="#22c55e" />
+        {isFarmerSelected ? (
+          /* Verified Farmer Display (Matching Stitch design) */
+          <View style={styles.verifiedFarmerRow}>
+            <View style={styles.verifiedFarmerLeft}>
+              <View style={styles.verifiedNameRow}>
+                <Text style={styles.verifiedFarmerName}>{farmerName}</Text>
+                <View style={styles.verifiedBadge}>
+                  <Ionicons name="checkmark-circle" size={12} color="#15803D" />
+                  <Text style={styles.verifiedBadgeText}>सत्यापित</Text>
+                </View>
               </View>
-              <Text style={styles.sectionTitle}>पर्ची विवरण जोड़ें</Text>
+              <Text style={styles.verifiedFatherText}>पिता: {fatherName || '—'}</Text>
+            </View>
+            <View style={styles.sattaCodeBox}>
+              <Text style={styles.sattaCodeLabel}>सट्टा कोड</Text>
+              <Text style={styles.sattaCodeValue}>{farmerCode}</Text>
             </View>
           </View>
+        ) : (
+          /* Farmer Entry & Recent Selection */
+          <View>
+            <View style={styles.inputRow}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.inputLabel}>किसान कोड</Text>
+                <TextInput
+                  style={styles.inputBox}
+                  value={farmerCode}
+                  onChangeText={v => {
+                    setFarmerCode(sanitizeFarmerCode(v));
+                    setFarmerLookupDone(false);
+                    setFarmerError('');
+                  }}
+                  onBlur={handleCodeBlur}
+                  placeholder="उदा: F-105"
+                  placeholderTextColor="#9CA3AF"
+                  maxLength={20}
+                />
+                {isLookingUp && (
+                  <View style={styles.lookupRow}>
+                    <ActivityIndicator size="small" color="#1B5E20" />
+                    <Text style={styles.lookupText}>खोज रहे हैं...</Text>
+                  </View>
+                )}
+              </View>
 
-          {/* Date Row with Shortcuts */}
-          <View style={{ marginBottom: 10 }}>
-            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-              <Text style={styles.fieldLabel}>तारीख / Date</Text>
-              <View style={styles.dateShortcutsRow}>
-                <TouchableOpacity
-                  style={[styles.dateChip, slipDate === todayFormatted() && styles.dateChipActive]}
-                  onPress={() => setSlipDate(todayFormatted())}
-                >
-                  <Text style={[styles.dateChipText, slipDate === todayFormatted() && styles.dateChipTextActive]}>
-                    आज
-                  </Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={[styles.dateChip, slipDate === yesterdayFormatted() && styles.dateChipActive]}
-                  onPress={() => setSlipDate(yesterdayFormatted())}
-                >
-                  <Text style={[styles.dateChipText, slipDate === yesterdayFormatted() && styles.dateChipTextActive]}>
-                    कल
-                  </Text>
-                </TouchableOpacity>
+              <View style={{ flex: 1.5, marginLeft: 10 }}>
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                  <Text style={styles.inputLabel}>किसान का नाम</Text>
+                  <TouchableOpacity
+                    style={[
+                      styles.smallFieldMic,
+                      isVoiceListening && activeVoiceTarget === 'name' && styles.smallFieldMicActive,
+                    ]}
+                    onPress={() => startVoiceForField('name')}
+                    activeOpacity={0.7}
+                  >
+                    <Ionicons
+                      name="mic"
+                      size={13}
+                      color={isVoiceListening && activeVoiceTarget === 'name' ? '#FFFFFF' : '#15803D'}
+                    />
+                  </TouchableOpacity>
+                </View>
+                <TextInput
+                  style={styles.inputBox}
+                  value={farmerName}
+                  onChangeText={v => {
+                    setFarmerName(sanitizeName(v));
+                    setFarmerError('');
+                  }}
+                  placeholder="नाम दर्ज करें"
+                  placeholderTextColor="#9CA3AF"
+                  maxLength={50}
+                />
               </View>
             </View>
+
+            <View style={{ marginTop: 10 }}>
+              <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                <Text style={styles.inputLabel}>पिता का नाम</Text>
+                <TouchableOpacity
+                  style={[
+                    styles.smallFieldMic,
+                    isVoiceListening && activeVoiceTarget === 'fatherName' && styles.smallFieldMicActive,
+                  ]}
+                  onPress={() => startVoiceForField('fatherName')}
+                  activeOpacity={0.7}
+                >
+                  <Ionicons
+                    name="mic"
+                    size={13}
+                    color={isVoiceListening && activeVoiceTarget === 'fatherName' ? '#FFFFFF' : '#15803D'}
+                  />
+                </TouchableOpacity>
+              </View>
+              <TextInput
+                style={styles.inputBox}
+                value={fatherName}
+                onChangeText={v => {
+                  setFatherName(sanitizeName(v));
+                  setFarmerError('');
+                }}
+                placeholder="पिता का नाम"
+                placeholderTextColor="#9CA3AF"
+                maxLength={50}
+              />
+            </View>
+
+            {!!farmerError && (
+              <View style={styles.errorBox}>
+                <Ionicons name="warning-outline" size={14} color="#DC2626" />
+                <Text style={styles.errorText}>{farmerError}</Text>
+              </View>
+            )}
+
+            {/* Recent Farmers Shortcuts */}
+            {recentFarmers.length > 0 && (
+              <View style={{ marginTop: 12 }}>
+                <Text style={styles.recentLabel}>हाल के किसान:</Text>
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginTop: 6 }}>
+                  {recentFarmers.map(f => (
+                    <TouchableOpacity
+                      key={f.farmer_code}
+                      style={styles.recentChip}
+                      onPress={() => applyRecentFarmer(f)}
+                      activeOpacity={0.7}
+                    >
+                      <Text style={styles.recentChipCode}>{f.farmer_code}</Text>
+                      <Text style={styles.recentChipName} numberOfLines={1}>
+                        {f.name}
+                      </Text>
+                    </TouchableOpacity>
+                  ))}
+                </ScrollView>
+              </View>
+            )}
+          </View>
+        )}
+      </View>
+
+
+
+      {/* ── 3. ENTERED PARCHIS LIST ("दर्ज पर्चियां") ── */}
+      {stagedSlips.length > 0 && (
+        <View style={{ marginBottom: 16 }}>
+          <View style={styles.sectionHeaderRow}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+              <Text style={styles.sectionTitle}>दर्ज पर्चियां</Text>
+              <View style={styles.slipCountBadge}>
+                <Text style={styles.slipCountBadgeText}>{stagedSlips.length} पर्ची जोड़ी गई</Text>
+              </View>
+            </View>
+            <Text style={styles.seasonText}>सीजन: {selectedSeason}</Text>
+          </View>
+
+          {stagedSlips.map((slip, idx) => (
+            <View key={slip.id} style={styles.stagedCard}>
+              <View style={styles.stagedCardTop}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                  <View style={styles.slipNumPill}>
+                    <Text style={styles.slipNumPillText}>पर्ची #{idx + 1}</Text>
+                  </View>
+                  <View style={styles.dateDisplay}>
+                    <Ionicons name="calendar-outline" size={13} color="#4B5563" />
+                    <Text style={styles.dateDisplayText}>{slip.date}</Text>
+                  </View>
+                </View>
+
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                  <TouchableOpacity
+                    onPress={() => handleEditSlip(slip)}
+                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                  >
+                    <Ionicons name="create-outline" size={18} color="#4B5563" />
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    onPress={() => removeSlip(slip.id)}
+                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                  >
+                    <Ionicons name="trash-outline" size={18} color="#DC2626" />
+                  </TouchableOpacity>
+                </View>
+              </View>
+
+              <View style={styles.stagedCardBottom}>
+                <View>
+                  <Text style={styles.weightLabel}>तौल (वजन)</Text>
+                  <View style={{ flexDirection: 'row', alignItems: 'baseline', gap: 4 }}>
+                    <Text style={styles.weightValue}>
+                      {parseFloat(slip.quantity).toFixed(2)}
+                    </Text>
+                    <Text style={styles.weightUnit}>क्विंटल</Text>
+                  </View>
+                </View>
+
+                <View
+                  style={[
+                    styles.ownerBadge,
+                    slip.caneOwner === 'मेरा गन्ना'
+                      ? styles.ownerBadgeMera
+                      : styles.ownerBadgeOther,
+                  ]}
+                >
+                  <Ionicons
+                    name={slip.caneOwner === 'मेरा गन्ना' ? 'leaf-outline' : 'people-outline'}
+                    size={13}
+                    color={slip.caneOwner === 'मेरा गन्ना' ? '#15803D' : '#92400E'}
+                  />
+                  <Text
+                    style={[
+                      styles.ownerBadgeText,
+                      slip.caneOwner === 'मेरा गन्ना'
+                        ? styles.ownerBadgeTextMera
+                        : styles.ownerBadgeTextOther,
+                    ]}
+                  >
+                    {slip.caneOwner}
+                  </Text>
+                </View>
+              </View>
+            </View>
+          ))}
+        </View>
+      )}
+
+      {/* ── 4. SUB-FORM TO ADD NEXT SLIP ── */}
+      <View style={[styles.card, editingSlipId ? styles.cardEditing : null]}>
+        <View style={styles.cardHeader}>
+          <View style={styles.cardHeaderLeft}>
+            <Ionicons
+              name={editingSlipId ? 'create-outline' : 'add-circle-outline'}
+              size={18}
+              color={editingSlipId ? '#D97706' : '#15803D'}
+            />
+            <Text style={styles.cardTitle}>
+              {editingSlipId ? 'पर्ची विवरण अपडेट करें' : `पर्ची #${stagedSlips.length + 1} का विवरण`}
+            </Text>
+          </View>
+          {editingSlipId && (
+            <TouchableOpacity onPress={() => setEditingSlipId(null)}>
+              <Text style={{ fontSize: 12, color: '#DC2626', fontWeight: '700' }}>रद्द करें</Text>
+            </TouchableOpacity>
+          )}
+        </View>
+
+        {/* Date Row with Shortcuts */}
+        <View style={{ marginBottom: 12 }}>
+          <View style={styles.labelRow}>
+            <Text style={styles.inputLabel}>तारीख</Text>
+            <View style={styles.dateShortcuts}>
+              <TouchableOpacity
+                style={[styles.dateChip, slipDate === todayFormatted() && styles.dateChipActive]}
+                onPress={() => setSlipDate(todayFormatted())}
+              >
+                <Text style={[styles.dateChipText, slipDate === todayFormatted() && styles.dateChipTextActive]}>
+                  ✓ आज
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.dateChip, slipDate === yesterdayFormatted() && styles.dateChipActive]}
+                onPress={() => setSlipDate(yesterdayFormatted())}
+              >
+                <Text style={[styles.dateChipText, slipDate === yesterdayFormatted() && styles.dateChipTextActive]}>
+                  कल
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+          <View style={styles.dateInputWrapper}>
             <TextInput
-              style={[styles.inputField, { letterSpacing: 1 }]}
+              style={styles.dateInput}
               value={slipDate}
               onChangeText={handleDateChange}
-              onFocus={() => {
-                setTimeout(() => scrollRef.current?.scrollTo({ y: 220, animated: true }), 120);
-              }}
               placeholder="DD/MM/YYYY"
-              placeholderTextColor="#475569"
+              placeholderTextColor="#9CA3AF"
               keyboardType="numeric"
               maxLength={10}
             />
+            <Ionicons name="calendar-outline" size={18} color="#6B7280" />
           </View>
-
-          {/* Cane Owner Radio */}
-          <View style={{ marginBottom: 10 }}>
-            <Text style={styles.fieldLabel}>गन्ना मालिक / Cane Owner</Text>
-            <View style={styles.ownerRow}>
-              <TouchableOpacity
-                style={[styles.ownerBtn, ownerType === 'self' && styles.ownerBtnSelf]}
-                onPress={() => { setOwnerType('self'); setOwnerName(''); }}
-              >
-                <Ionicons
-                  name={ownerType === 'self' ? 'checkmark-circle' : 'radio-button-off'}
-                  size={15}
-                  color={ownerType === 'self' ? '#22c55e' : '#64748b'}
-                />
-                <Text style={[styles.ownerBtnText, ownerType === 'self' && { color: '#22c55e' }]}>
-                  खुद का (मेरा गन्ना)
-                </Text>
-              </TouchableOpacity>
-
-              <TouchableOpacity
-                style={[styles.ownerBtn, ownerType === 'other' && styles.ownerBtnOther]}
-                onPress={() => setOwnerType('other')}
-              >
-                <Ionicons
-                  name={ownerType === 'other' ? 'checkmark-circle' : 'radio-button-off'}
-                  size={15}
-                  color={ownerType === 'other' ? '#f0a500' : '#64748b'}
-                />
-                <Text style={[styles.ownerBtnText, ownerType === 'other' && { color: '#f0a500' }]}>
-                  दूसरे का
-                </Text>
-              </TouchableOpacity>
-            </View>
-
-            {ownerType === 'other' && (
-              <TextInput
-                style={[styles.inputField, { marginTop: 6 }]}
-                value={ownerName}
-                onChangeText={v => setOwnerName(sanitizeName(v))}
-                onFocus={() => {
-                  setTimeout(() => scrollRef.current?.scrollTo({ y: 320, animated: true }), 120);
-                }}
-                placeholder="मालिक का नाम दर्ज करें"
-                placeholderTextColor="#475569"
-                autoCorrect={false}
-                maxLength={50}
-              />
-            )}
-          </View>
-
-          {/* Quantity */}
-          <View style={{ marginBottom: 10 }}>
-            <Text style={styles.fieldLabel}>मात्रा / Quantity (क्विंटल)</Text>
-            <TextInput
-              ref={qtyRef}
-              style={[styles.inputField, { fontSize: 16, fontWeight: '800' }]}
-              value={quantity}
-              onChangeText={v => setQuantity(sanitizeQuantity(v))}
-              onFocus={() => {
-                setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 120);
-              }}
-              placeholder="जैसे: 75.0"
-              placeholderTextColor="#475569"
-              keyboardType="numeric"
-              maxLength={8}
-              returnKeyType="done"
-            />
-          </View>
-
-          {/* Comment (Optional) */}
-          <View style={{ marginBottom: 14 }}>
-            <Text style={styles.fieldLabel}>टिप्पणी / Comment (वैकल्पिक)</Text>
-            <TextInput
-              style={[styles.inputField, { height: 42 }]}
-              value={comment}
-              onChangeText={v => setComment(sanitizeComment(v))}
-              onFocus={() => {
-                setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 120);
-              }}
-              placeholder="कोई नोट..."
-              placeholderTextColor="#475569"
-              maxLength={200}
-            />
-          </View>
-
-          {/* Add Slip Button */}
-          <TouchableOpacity style={styles.addSlipBtn} onPress={handleAddSlip} activeOpacity={0.8}>
-            <Ionicons name="add-circle" size={19} color="#0f172a" />
-            <Text style={styles.addSlipBtnText}>+ पर्ची जोड़ें (Add Slip)</Text>
-          </TouchableOpacity>
         </View>
 
-        {/* ── 4. Staged Slips List ── */}
-        {stagedSlips.length > 0 && (
-          <View style={styles.stagedSection}>
-            <View style={styles.stagedHeader}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                <Ionicons name="layers" size={16} color="#06b6d4" />
-                <Text style={styles.stagedTitle}>
-                  तैयार पर्चियां ({stagedSlips.length})
-                </Text>
-              </View>
-              <Text style={styles.stagedTotalText}>
-                कुल: {totalQty.toFixed(1)} क्विं
+        {/* Cane Owner Toggle */}
+        <View style={{ marginBottom: 12 }}>
+          <Text style={styles.inputLabel}>गन्ना किसका है?</Text>
+          <View style={styles.ownerToggleRow}>
+            <TouchableOpacity
+              style={[styles.ownerToggleBtn, ownerType === 'self' && styles.ownerToggleBtnActive]}
+              onPress={() => {
+                setOwnerType('self');
+                setOwnerName('');
+              }}
+              activeOpacity={0.8}
+            >
+              <Ionicons
+                name="leaf-outline"
+                size={16}
+                color={ownerType === 'self' ? '#15803D' : '#6B7280'}
+              />
+              <Text style={[styles.ownerToggleText, ownerType === 'self' && styles.ownerToggleTextActive]}>
+                🌾 मेरा गन्ना
               </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[styles.ownerToggleBtn, ownerType === 'other' && styles.ownerToggleBtnActive]}
+              onPress={() => setOwnerType('other')}
+              activeOpacity={0.8}
+            >
+              <Ionicons
+                name="people-outline"
+                size={16}
+                color={ownerType === 'other' ? '#15803D' : '#6B7280'}
+              />
+              <Text style={[styles.ownerToggleText, ownerType === 'other' && styles.ownerToggleTextActive]}>
+                👥 किसी अन्य का
+              </Text>
+            </TouchableOpacity>
+          </View>
+
+          {ownerType === 'other' && (
+            <TextInput
+              style={[styles.inputBox, { marginTop: 8 }]}
+              value={ownerName}
+              onChangeText={v => setOwnerName(sanitizeName(v))}
+              placeholder="मालिक का नाम दर्ज करें"
+              placeholderTextColor="#9CA3AF"
+              maxLength={50}
+            />
+          )}
+        </View>
+
+        {/* Quantity (Weight) */}
+        <View style={{ marginBottom: 12 }}>
+          <Text style={styles.inputLabel}>तौल / वजन (क्विंटल)</Text>
+          <View style={styles.qtyInputWrapper}>
+            <TextInput
+              ref={qtyRef}
+              style={styles.qtyInput}
+              value={quantity}
+              onChangeText={v => setQuantity(sanitizeQuantity(v))}
+              placeholder="00.00"
+              placeholderTextColor="#9CA3AF"
+              keyboardType="decimal-pad"
+              maxLength={8}
+            />
+            <Text style={styles.qtyUnitSuffix}>क्विंटल</Text>
+          </View>
+        </View>
+
+        {/* Optional Comment */}
+        <View style={{ marginBottom: 16 }}>
+          <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+            <Text style={styles.inputLabel}>टिप्पणी (वैकल्पिक)</Text>
+            <TouchableOpacity
+              style={[
+                styles.smallFieldMic,
+                isVoiceListening && activeVoiceTarget === 'comment' && styles.smallFieldMicActive,
+              ]}
+              onPress={() => startVoiceForField('comment')}
+              activeOpacity={0.7}
+            >
+              <Ionicons
+                name="mic"
+                size={13}
+                color={isVoiceListening && activeVoiceTarget === 'comment' ? '#FFFFFF' : '#15803D'}
+              />
+            </TouchableOpacity>
+          </View>
+          <TextInput
+            style={[styles.inputBox, { height: 42 }]}
+            value={comment}
+            onChangeText={v => setComment(sanitizeComment(v))}
+            placeholder="कोई नोट..."
+            placeholderTextColor="#9CA3AF"
+            maxLength={200}
+          />
+        </View>
+
+        {/* Add Next Parchi Button (Styled like Stitch reference) */}
+        <TouchableOpacity style={styles.addSlipBtn} onPress={handleAddSlip} activeOpacity={0.85}>
+          <Ionicons name="add-circle-outline" size={20} color="#1E40AF" />
+          <Text style={styles.addSlipBtnText}>
+            {editingSlipId ? '✓ पर्ची अपडेट करें' : `+ अगली पर्ची जोड़ें (#${stagedSlips.length + 1})`}
+          </Text>
+        </TouchableOpacity>
+        <View style={styles.addSlipFooterRow}>
+          <Text style={styles.addSlipFooterLeft}>⚡ त्वरित प्रविष्टि: तारीख, वजन, मालिक</Text>
+          <Text style={styles.addSlipFooterRight}>1-क्लिक सेव</Text>
+        </View>
+      </View>
+
+      {/* ── 5. BATCH SUMMARY CARD ── */}
+      {stagedSlips.length > 0 && (
+        <View style={styles.card}>
+          <View style={styles.cardHeader}>
+            <View style={styles.cardHeaderLeft}>
+              <Ionicons name="receipt-outline" size={18} color="#15803D" />
+              <Text style={styles.cardTitle}>बैच सारांश (Summary)</Text>
+            </View>
+            <View style={styles.badgeReady}>
+              <Text style={styles.badgeReadyText}>तैयार</Text>
+            </View>
+          </View>
+
+          <View style={styles.summaryGrid}>
+            <View style={styles.summaryBox}>
+              <Text style={styles.summaryLabel}>कुल पर्चियां</Text>
+              <View style={{ flexDirection: 'row', alignItems: 'baseline', gap: 4 }}>
+                <Text style={styles.summaryValueBlack}>{stagedSlips.length}</Text>
+                <Text style={styles.summaryUnit}> पर्ची</Text>
+              </View>
             </View>
 
-            {stagedSlips.map((slip, idx) => (
-              <View key={slip.id} style={styles.slipCard}>
-                <View style={styles.slipIndexBadge}>
-                  <Text style={styles.slipIndexText}>#{idx + 1}</Text>
-                </View>
-
-                <View style={styles.slipDetails}>
-                  <View style={styles.slipBadgeRow}>
-                    <View style={styles.datePill}>
-                      <Ionicons name="calendar-outline" size={11} color="#f0a500" />
-                      <Text style={styles.datePillText}>{slip.date}</Text>
-                    </View>
-                    <View style={styles.ownerPill}>
-                      <Ionicons name="leaf-outline" size={11} color="#22c55e" />
-                      <Text style={styles.ownerPillText}>{slip.caneOwner}</Text>
-                    </View>
-                  </View>
-                  {!!slip.comment && (
-                    <Text style={styles.slipCommentText} numberOfLines={1}>
-                      {slip.comment}
-                    </Text>
-                  )}
-                </View>
-
-                <View style={styles.slipQtyBox}>
-                  <Text style={styles.slipQtyValue}>
-                    {parseFloat(slip.quantity).toFixed(2)}
-                  </Text>
-                  <Text style={styles.slipQtyUnit}>क्विं</Text>
-                </View>
-
-                <TouchableOpacity
-                  onPress={() => removeSlip(slip.id)}
-                  style={styles.deleteSlipBtn}
-                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                >
-                  <Ionicons name="trash-outline" size={17} color="#ef4444" />
-                </TouchableOpacity>
+            <View style={styles.summaryBox}>
+              <Text style={styles.summaryLabel}>कुल तौल (Gross)</Text>
+              <View style={{ flexDirection: 'row', alignItems: 'baseline', gap: 4 }}>
+                <Text style={styles.summaryValueGreen}>{totalQty.toFixed(2)}</Text>
+                <Text style={styles.summaryUnit}> क्विं.</Text>
               </View>
-            ))}
+            </View>
           </View>
-        )}
 
-        {/* ── 5. Final Save All Button ── */}
-        {stagedSlips.length > 0 && (
+          <View style={styles.avgRow}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+              <Ionicons name="calculator-outline" size={16} color="#4B5563" />
+              <Text style={styles.avgLabel}>औसत तौल प्रति पर्ची:</Text>
+            </View>
+            <Text style={styles.avgValue}>{avgQty.toFixed(2)} क्विंटल</Text>
+          </View>
+        </View>
+      )}
+
+      {/* ── 6. PRIMARY SAVE ALL BUTTON ── */}
+      {stagedSlips.length > 0 && (
+        <View style={{ marginTop: 6, marginBottom: 20 }}>
           <TouchableOpacity
-            style={[styles.submitAllBtn, isSubmitting && styles.submitAllBtnDisabled]}
+            style={[styles.saveAllBtn, isSubmitting && styles.saveAllBtnDisabled]}
             onPress={handleSubmitAll}
             disabled={isSubmitting}
             activeOpacity={0.85}
           >
             {isSubmitting ? (
-              <ActivityIndicator color="#0f172a" />
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <ActivityIndicator color="#FFFFFF" size="small" />
+                <Text style={styles.saveAllBtnText}>बैच पर्चियां सुरक्षित हो रही हैं...</Text>
+              </View>
             ) : (
               <>
-                <Ionicons name="checkmark-done" size={20} color="#0f172a" />
-                <Text style={styles.submitAllBtnText}>
-                  सभी {stagedSlips.length} पर्चियां सेव करें · {totalQty.toFixed(1)} क्विं
+                <Ionicons name="checkmark-circle-outline" size={22} color="#FFFFFF" />
+                <Text style={styles.saveAllBtnText}>
+                  ✓ सभी पर्चियां सेव करें ({stagedSlips.length} पर्चियां)
                 </Text>
               </>
             )}
           </TouchableOpacity>
-        )}
 
-        <View style={{ height: 40 }} />
-      </ScrollView>
-    </View>
+          <View style={styles.offlineIndicatorRow}>
+            <Ionicons name="wifi-outline" size={13} color="#15803D" />
+            <Text style={styles.offlineIndicatorText}>
+              ऑफ़लाइन मोड सक्रिय • स्वतः सिंक होगा
+            </Text>
+          </View>
+        </View>
+      )}
+    </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#0d0d1a',
+    backgroundColor: '#F8FAF6',
   },
   content: {
-    paddingHorizontal: 14,
-    paddingTop: 6,
-    paddingBottom: 40,
+    paddingHorizontal: 16,
+    paddingTop: 12,
   },
   successBanner: {
+    backgroundColor: '#15803D',
+    borderRadius: 14,
+    paddingVertical: 14,
+    paddingHorizontal: 16,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginBottom: 16,
+    ...Shadows.md,
+  },
+  successText: {
+    color: '#FFFFFF',
+    fontSize: 15,
+    fontWeight: '800',
+  },
+  voiceToast: {
+    backgroundColor: '#FEF3C7',
+    borderRadius: 10,
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginBottom: 12,
+    borderWidth: 1,
+    borderColor: '#FDE68A',
+  },
+  voiceToastText: {
+    fontSize: 12,
+    color: '#78350F',
+    fontWeight: '700',
+  },
+  card: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#E5E7EB',
+    padding: 16,
+    marginBottom: 16,
+    ...Shadows.sm,
+  },
+  cardEditing: {
+    borderColor: '#F59E0B',
+    borderWidth: 1.5,
+  },
+  cardHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 14,
+  },
+  cardHeaderLeft: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    backgroundColor: '#22c55e',
-    borderRadius: 12,
-    padding: 12,
-    marginBottom: 12,
   },
-  successText: {
-    color: '#fff',
-    fontWeight: '700',
-    fontSize: 14,
-    flex: 1,
-  },
-
-  // Recent Farmers
-  recentBox: {
-    backgroundColor: '#16162a',
+  farmerIconCircle: {
+    width: 28,
+    height: 28,
     borderRadius: 14,
-    padding: 10,
-    marginBottom: 10,
-    borderWidth: 1,
-    borderColor: 'rgba(240,165,0,0.25)',
+    backgroundColor: '#DCFCE7',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  recentTitle: {
-    color: '#f0a500',
+  cardTitle: {
+    fontSize: 15,
+    fontWeight: '800',
+    color: '#111827',
+  },
+  changeBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 8,
+    backgroundColor: '#DCFCE7',
+  },
+  changeBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#15803D',
+  },
+  badgeRequired: {
+    backgroundColor: '#EFF6FF',
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  badgeRequiredText: {
     fontSize: 11,
     fontWeight: '700',
-    marginBottom: 6,
+    color: '#1D4ED8',
   },
-  recentScroll: {
+  verifiedFarmerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: '#F8FAFC',
+    borderRadius: 12,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+  },
+  verifiedFarmerLeft: {
+    flex: 1,
+  },
+  verifiedNameRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  verifiedFarmerName: {
+    fontSize: 17,
+    fontWeight: '800',
+    color: '#111827',
+  },
+  verifiedBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    backgroundColor: '#DCFCE7',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 6,
+  },
+  verifiedBadgeText: {
+    fontSize: 10,
+    fontWeight: '700',
+    color: '#15803D',
+  },
+  verifiedFatherText: {
+    fontSize: 13,
+    color: '#6B7280',
+    marginTop: 4,
+    fontWeight: '500',
+  },
+  sattaCodeBox: {
+    backgroundColor: '#EFF6FF',
+    borderRadius: 10,
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: '#BFDBFE',
+  },
+  sattaCodeLabel: {
+    fontSize: 10,
+    color: '#1E40AF',
+    fontWeight: '600',
+  },
+  sattaCodeValue: {
+    fontSize: 18,
+    fontWeight: '800',
+    color: '#1E40AF',
+    marginTop: 2,
+  },
+  inputRow: {
     flexDirection: 'row',
   },
-  recentChip: {
-    backgroundColor: '#0d0d1a',
-    borderRadius: 18,
+  inputLabel: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: '#374151',
+    marginBottom: 6,
+  },
+  inputBox: {
+    backgroundColor: '#F0F4F8',
+    borderRadius: 12,
     paddingHorizontal: 12,
+    paddingVertical: 10,
+    fontSize: 14,
+    color: '#111827',
+  },
+  lookupRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginTop: 4,
+  },
+  lookupText: {
+    fontSize: 11,
+    color: '#1B5E20',
+    fontWeight: '600',
+  },
+  errorBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginTop: 8,
+  },
+  errorText: {
+    fontSize: 12,
+    color: '#DC2626',
+    fontWeight: '600',
+  },
+  recentLabel: {
+    fontSize: 12,
+    color: '#6B7280',
+    fontWeight: '600',
+  },
+  recentChip: {
+    backgroundColor: '#F1F5F9',
+    borderRadius: 8,
+    paddingHorizontal: 10,
     paddingVertical: 6,
     marginRight: 8,
-    borderWidth: 1,
-    borderColor: 'rgba(240,165,0,0.35)',
+    flexDirection: 'row',
     alignItems: 'center',
+    gap: 6,
   },
   recentChipCode: {
-    color: '#f0a500',
-    fontSize: 12,
-    fontWeight: '800',
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#1B5E20',
   },
   recentChipName: {
-    color: '#94a3b8',
-    fontSize: 10,
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#374151',
+  },
+  voiceBanner: {
+    backgroundColor: '#FFEDD5',
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: '#FED7AA',
+    padding: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 16,
+  },
+  voiceBannerLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flex: 1,
+    marginRight: 8,
+  },
+  voiceIconCircle: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: '#78350F',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  voiceBannerTitle: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: '#78350F',
+  },
+  voiceBannerSubtitle: {
+    fontSize: 11,
+    color: '#92400E',
     marginTop: 1,
   },
-
-  // Section Card
-  sectionCard: {
-    backgroundColor: '#16162a',
-    borderRadius: 16,
-    padding: 14,
-    marginBottom: 12,
-    borderWidth: 1,
-    borderColor: '#23233c',
+  voiceActionBtn: {
+    backgroundColor: '#78350F',
+    borderRadius: 18,
+    paddingVertical: 7,
+    paddingHorizontal: 14,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
   },
-  slipSectionCard: {
-    borderColor: 'rgba(34,197,94,0.3)',
+  voiceActionBtnActive: {
+    backgroundColor: '#B45309',
+  },
+  voiceActionBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#FFFFFF',
   },
   sectionHeaderRow: {
     flexDirection: 'row',
@@ -733,274 +1253,334 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     marginBottom: 10,
   },
-  sectionHeaderLeft: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  sectionIconCircle: {
-    width: 28,
-    height: 28,
-    borderRadius: 14,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
   sectionTitle: {
-    color: '#f8fafc',
-    fontSize: 14,
+    fontSize: 16,
     fontWeight: '800',
+    color: '#111827',
   },
-  checkedPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    backgroundColor: 'rgba(34,197,94,0.12)',
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-    borderRadius: 10,
-  },
-  checkedPillText: {
-    color: '#22c55e',
-    fontSize: 11,
-    fontWeight: '700',
-  },
-
-  // Form Fields
-  rowDouble: {
-    flexDirection: 'row',
-    gap: 10,
-  },
-  fieldLabel: {
-    color: '#94a3b8',
-    fontSize: 11,
-    fontWeight: '600',
-    marginBottom: 4,
-  },
-  inputField: {
-    backgroundColor: '#0d0d1a',
-    borderRadius: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    color: '#f8fafc',
-    fontSize: 14,
-    fontWeight: '600',
-    borderWidth: 1.5,
-    borderColor: '#23233c',
-  },
-  lookupIndicator: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    marginTop: 4,
-  },
-  lookupText: {
-    color: '#f0a500',
-    fontSize: 11,
-  },
-  errorBox: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    marginTop: 8,
-  },
-  errorText: {
-    color: '#ef4444',
-    fontSize: 12,
-    fontWeight: '600',
-  },
-
-  // Date Shortcuts
-  dateShortcutsRow: {
-    flexDirection: 'row',
-    gap: 6,
-  },
-  dateChip: {
-    paddingHorizontal: 8,
-    paddingVertical: 2,
+  slipCountBadge: {
+    backgroundColor: '#EFF6FF',
     borderRadius: 8,
-    backgroundColor: '#0d0d1a',
-    borderWidth: 1,
-    borderColor: '#23233c',
+    paddingHorizontal: 8,
+    paddingVertical: 3,
   },
-  dateChipActive: {
-    borderColor: '#f0a500',
-    backgroundColor: 'rgba(240,165,0,0.12)',
-  },
-  dateChipText: {
-    color: '#94a3b8',
-    fontSize: 11,
-    fontWeight: '600',
-  },
-  dateChipTextActive: {
-    color: '#f0a500',
-    fontWeight: '700',
-  },
-
-  // Owner Options
-  ownerRow: {
-    flexDirection: 'row',
-    gap: 8,
-  },
-  ownerBtn: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    backgroundColor: '#0d0d1a',
-    borderRadius: 10,
-    paddingVertical: 10,
-    borderWidth: 1.5,
-    borderColor: '#23233c',
-  },
-  ownerBtnSelf: {
-    borderColor: '#22c55e',
-    backgroundColor: 'rgba(34,197,94,0.08)',
-  },
-  ownerBtnOther: {
-    borderColor: '#f0a500',
-    backgroundColor: 'rgba(240,165,0,0.08)',
-  },
-  ownerBtnText: {
-    color: '#94a3b8',
+  slipCountBadgeText: {
     fontSize: 12,
-    fontWeight: '600',
+    fontWeight: '700',
+    color: '#1E40AF',
   },
-
-  // Add Slip Button
-  addSlipBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    backgroundColor: '#f0a500',
-    borderRadius: 12,
-    paddingVertical: 13,
+  seasonText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#15803D',
   },
-  addSlipBtnText: {
-    color: '#0f172a',
-    fontSize: 14,
-    fontWeight: '900',
-  },
-
-  // Staged Slips Section
-  stagedSection: {
-    backgroundColor: '#16162a',
-    borderRadius: 16,
-    padding: 14,
-    marginBottom: 14,
+  stagedCard: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 14,
     borderWidth: 1,
-    borderColor: 'rgba(6,182,212,0.3)',
+    borderColor: '#E5E7EB',
+    borderLeftWidth: 4,
+    borderLeftColor: '#1B5E20',
+    padding: 14,
+    marginBottom: 10,
+    ...Shadows.sm,
   },
-  stagedHeader: {
+  stagedCardTop: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     marginBottom: 10,
   },
-  stagedTitle: {
-    color: '#f8fafc',
-    fontSize: 14,
-    fontWeight: '800',
+  slipNumPill: {
+    backgroundColor: '#EFF6FF',
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
   },
-  stagedTotalText: {
-    color: '#06b6d4',
+  slipNumPillText: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: '#1E40AF',
+  },
+  dateDisplay: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  dateDisplayText: {
     fontSize: 13,
-    fontWeight: '800',
+    fontWeight: '600',
+    color: '#374151',
   },
-
-  // Individual Staged Slip Card
-  slipCard: {
+  stagedCardBottom: {
     flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    backgroundColor: '#0d0d1a',
-    borderRadius: 12,
-    padding: 10,
-    marginBottom: 8,
-    borderWidth: 1,
-    borderColor: '#23233c',
+    alignItems: 'flex-end',
+    justifyContent: 'space-between',
   },
-  slipIndexBadge: {
-    width: 24,
-    height: 24,
-    borderRadius: 12,
-    backgroundColor: '#16162a',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  slipIndexText: {
-    color: '#64748b',
+  weightLabel: {
     fontSize: 11,
-    fontWeight: '800',
-  },
-  slipDetails: {
-    flex: 1,
-  },
-  slipBadgeRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    flexWrap: 'wrap',
-  },
-  datePill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 3,
-  },
-  datePillText: {
-    color: '#f0a500',
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  ownerPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 3,
-  },
-  ownerPillText: {
-    color: '#22c55e',
-    fontSize: 11,
+    color: '#6B7280',
     fontWeight: '600',
   },
-  slipCommentText: {
-    color: '#cbd5e1',
-    fontSize: 11,
-    marginTop: 2,
+  weightValue: {
+    fontSize: 24,
+    fontWeight: '800',
+    color: '#15803D',
+  },
+  weightUnit: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#374151',
+  },
+  ownerBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    borderRadius: 16,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+  },
+  ownerBadgeMera: {
+    backgroundColor: '#DCFCE7',
+  },
+  ownerBadgeOther: {
+    backgroundColor: '#FFEDD5',
+  },
+  ownerBadgeText: {
+    fontSize: 12,
     fontWeight: '700',
   },
-  slipQtyBox: {
-    alignItems: 'flex-end',
+  ownerBadgeTextMera: {
+    color: '#15803D',
   },
-  slipQtyValue: {
-    color: '#06b6d4',
+  ownerBadgeTextOther: {
+    color: '#92400E',
+  },
+  labelRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 6,
+  },
+  dateShortcuts: {
+    flexDirection: 'row',
+    gap: 6,
+  },
+  dateChip: {
+    backgroundColor: '#EFF6FF',
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  dateChipActive: {
+    backgroundColor: '#1B5E20',
+  },
+  dateChipText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#1E40AF',
+  },
+  dateChipTextActive: {
+    color: '#FFFFFF',
+  },
+  dateInputWrapper: {
+    backgroundColor: '#F0F4F8',
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  dateInput: {
+    flex: 1,
+    fontSize: 15,
+    fontWeight: '700',
+    color: '#111827',
+  },
+  ownerToggleRow: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  ownerToggleBtn: {
+    flex: 1,
+    backgroundColor: '#F8FAFC',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    paddingVertical: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexDirection: 'row',
+    gap: 6,
+  },
+  ownerToggleBtnActive: {
+    backgroundColor: '#DCFCE7',
+    borderColor: '#22C55E',
+    borderWidth: 1.5,
+  },
+  ownerToggleText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#4B5563',
+  },
+  ownerToggleTextActive: {
+    color: '#15803D',
+  },
+  qtyInputWrapper: {
+    backgroundColor: '#F0F4F8',
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  qtyInput: {
+    flex: 1,
+    fontSize: 22,
+    fontWeight: '800',
+    color: '#111827',
+  },
+  qtyUnitSuffix: {
     fontSize: 14,
-    fontWeight: '900',
+    fontWeight: '700',
+    color: '#4B5563',
   },
-  slipQtyUnit: {
-    color: '#64748b',
-    fontSize: 10,
-  },
-  deleteSlipBtn: {
-    padding: 4,
-  },
-
-  // Submit All Button
-  submitAllBtn: {
+  addSlipBtn: {
+    backgroundColor: '#EFF6FF',
+    borderRadius: 14,
+    borderWidth: 1.5,
+    borderColor: '#BFDBFE',
+    paddingVertical: 13,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
-    backgroundColor: '#22c55e',
-    borderRadius: 14,
-    paddingVertical: 15,
   },
-  submitAllBtnDisabled: {
+  addSlipBtnText: {
+    fontSize: 15,
+    fontWeight: '800',
+    color: '#1E40AF',
+  },
+  addSlipFooterRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 8,
+    paddingHorizontal: 4,
+  },
+  addSlipFooterLeft: {
+    fontSize: 11,
+    color: '#6B7280',
+    fontWeight: '500',
+  },
+  addSlipFooterRight: {
+    fontSize: 11,
+    color: '#15803D',
+    fontWeight: '700',
+  },
+  badgeReady: {
+    backgroundColor: '#DCFCE7',
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  badgeReadyText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#15803D',
+  },
+  summaryGrid: {
+    flexDirection: 'row',
+    gap: 10,
+    marginBottom: 12,
+  },
+  summaryBox: {
+    flex: 1,
+    backgroundColor: '#EFF6FF',
+    borderRadius: 12,
+    padding: 12,
+  },
+  summaryLabel: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#6B7280',
+    marginBottom: 4,
+  },
+  summaryValueBlack: {
+    fontSize: 26,
+    fontWeight: '800',
+    color: '#111827',
+  },
+  summaryValueGreen: {
+    fontSize: 26,
+    fontWeight: '800',
+    color: '#15803D',
+  },
+  summaryUnit: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#374151',
+  },
+  avgRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingTop: 8,
+    borderTopWidth: 1,
+    borderTopColor: '#F3F4F6',
+  },
+  avgLabel: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: '#4B5563',
+  },
+  avgValue: {
+    fontSize: 17,
+    fontWeight: '800',
+    color: '#111827',
+  },
+  saveAllBtn: {
+    minHeight: 52,
+    backgroundColor: '#1B5E20',
+    borderRadius: 16,
+    paddingVertical: 16,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    ...Shadows.md,
+  },
+  saveAllBtnDisabled: {
     opacity: 0.6,
   },
-  submitAllBtnText: {
-    color: '#0f172a',
-    fontSize: 15,
-    fontWeight: '900',
+  saveAllBtnText: {
+    color: '#FFFFFF',
+    fontSize: 16,
+    fontWeight: '800',
+  },
+  offlineIndicatorRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    marginTop: 10,
+  },
+  offlineIndicatorText: {
+    fontSize: 12,
+    color: '#15803D',
+    fontWeight: '600',
+  },
+  smallFieldMic: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    backgroundColor: '#DCFCE7',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  smallFieldMicActive: {
+    backgroundColor: '#15803D',
   },
 });

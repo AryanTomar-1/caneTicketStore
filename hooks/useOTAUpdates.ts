@@ -79,11 +79,33 @@ export const useOTAUpdates = () => {
   // ── Apply / reload ────────────────────────────────────────────────────────
 
   const applyUpdate = useCallback(async () => {
-    if (__DEV__) return;
+    if (__DEV__) {
+      console.log('[OTA] applyUpdate called in DEV mode (no-op)');
+      return;
+    }
     try {
       await Updates.reloadAsync();
     } catch (err) {
       console.warn('[OTA] Reload failed:', err);
+      throw err;
+    }
+  }, []);
+
+  // ── Listen for already downloaded update on reopen ────────────────────────
+
+  useEffect(() => {
+    if (__DEV__ || !Updates.isEnabled) return;
+    try {
+      if (typeof Updates.addUpdatesStateChangeListener === 'function') {
+        const sub = Updates.addUpdatesStateChangeListener((event) => {
+          if (event?.context?.isUpdatePending) {
+            setStatus('ready');
+          }
+        });
+        return () => sub?.remove?.();
+      }
+    } catch (e) {
+      // Ignore if listener not supported in current environment
     }
   }, []);
 

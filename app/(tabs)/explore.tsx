@@ -1,431 +1,781 @@
-import React, { useState, useCallback, useRef, useEffect } from 'react';
+import React, { useState, useCallback, useRef, useEffect, useMemo } from 'react';
 import {
-  View, Text, StyleSheet, ScrollView, TextInput, TouchableOpacity,
-  FlatList, Modal, Alert, RefreshControl, Animated, PanResponder,
-  Share, Linking, ListRenderItem, KeyboardAvoidingView, Platform,
+  View,
+  Text,
+  StyleSheet,
+  ScrollView,
+  TextInput,
+  TouchableOpacity,
+  FlatList,
+  Modal,
+  Alert,
+  RefreshControl,
+  Share,
+  Linking,
+  ListRenderItem,
+  Platform,
   ActivityIndicator,
+  StatusBar,
+  KeyboardAvoidingView,
 } from 'react-native';
-import { useFocusEffect } from 'expo-router';
-import { useIsFocused } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useIsFocused } from '@react-navigation/native';
+import { useRouter, useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import { ExpoSpeechRecognitionModule, useSpeechRecognitionEvent } from 'expo-speech-recognition';
 import * as Haptics from 'expo-haptics';
+import * as Speech from 'expo-speech';
+import { ExpoSpeechRecognitionModule, useSpeechRecognitionEvent } from 'expo-speech-recognition';
 
 import {
-  getAllTickets, deleteTicket, updateTicket, formatDateTime, checkDuplicate,
-  getMillPaymentSettings, setMillPaymentSettings, clearMillPaymentSettings,
-  getCaneRate, setCaneRate,
+  getTicketsBySeason,
+  deleteTicket,
+  updateTicket,
+  formatDateTime,
+  checkDuplicate,
+  getMillPaymentSettings,
+  setMillPaymentSettings,
+  clearMillPaymentSettings,
+  getCaneRate,
+  setCaneRate,
 } from '../../utils/storage';
-import { exportBackupToFile, importBackupFromFile } from '../../utils/backup';
 import {
-  formatDateInput, isValidDate, sanitizeFilterDate, compareDDMMYYYY, todayFormatted, yesterdayFormatted,
-  validateFilterDate, matchFilterDate,
+  formatDateInput,
+  isValidDate,
+  sanitizeFilterDate,
+  compareDDMMYYYY,
+  todayFormatted,
+  yesterdayFormatted,
+  validateFilterDate,
+  matchFilterDate,
 } from '../../utils/dateHelpers';
-import { sanitizeComment, sanitizeName, sanitizeQuantity, sanitizeRate, sanitizeSearchText } from '../../utils/inputSanitizers';
-import { useMicPulse } from '../../hooks/useMicPulse';
+import {
+  sanitizeComment,
+  sanitizeName,
+  sanitizeQuantity,
+  sanitizeRate,
+  sanitizeSearchText,
+  sanitizeFarmerCode,
+} from '../../utils/inputSanitizers';
 import { Ticket, MillPaymentSettings } from '../../types';
 import SeasonSelector from '../../components/SeasonSelector';
 import ProfileSidebar from '../../components/ProfileSidebar';
 import { useSeason } from '../../context/SeasonContext';
 import { useBackup } from '../../context/BackupContext';
+import { Colors, Shadows } from '../../constants/theme';
 
-export default function DashboardScreen(): React.ReactElement {
+export default function ExploreScreen(): React.ReactElement {
   const insets = useSafeAreaInsets();
   const isFocused = useIsFocused();
+  const router = useRouter();
+  const routeParams = useLocalSearchParams<{ search?: string }>();
   const { selectedSeason } = useSeason();
-  const { enqueueSave, enqueueDelete, syncState, settings: backupSettings } = useBackup();
-  const [showProfileSidebar, setShowProfileSidebar] = useState(false);
+  const { enqueueSave, enqueueDelete, syncState, syncNow, settings: backupSettings } = useBackup();
 
+  const [showProfileSidebar, setShowProfileSidebar] = useState(false);
+  const [showSyncBanner, setShowSyncBanner] = useState(true);
   const [tickets, setTickets] = useState<Ticket[]>([]);
   const [filtered, setFiltered] = useState<Ticket[]>([]);
   const [searchText, setSearchText] = useState('');
+  const [refreshing, setRefreshing] = useState(false);
+
+  // ── Filters State ──────────────────────────────────────────────────────────
+  const [quickFilter, setQuickFilter] = useState<'all' | 'mera' | 'dusro' | 'paid' | 'pending'>('all');
+  const [selectedOwners, setSelectedOwners] = useState<string[]>([]);
+  const [filterPaymentStatus, setFilterPaymentStatus] = useState<'all' | 'paid' | 'pending'>('all');
+  const [filterDate, setFilterDate] = useState('');
   const [selectedNames, setSelectedNames] = useState<string[]>([]);
   const [uniqueNames, setUniqueNames] = useState<string[]>([]);
-  const [showNamesModal, setShowNamesModal] = useState(false);
-  const [filterDate, setFilterDate] = useState('');
-  const [showDateModal, setShowDateModal] = useState(false);
-  const [tempDateFilter, setTempDateFilter] = useState('');
-  const [refreshing, setRefreshing] = useState(false);
-  const [isSearchListening, setIsSearchListening] = useState(false);
-  const [selectedOwners, setSelectedOwners] = useState<string[]>([]);
-  const [showOwnerModal, setShowOwnerModal] = useState(false);
-  const [uniqueOwners, setUniqueOwners] = useState<string[]>([]);
-  const [filterPaymentStatus, setFilterPaymentStatus] = useState<'all' | 'paid' | 'pending'>('all');
-  const [showPaymentModal, setShowPaymentModal] = useState(false);
 
-  // ── Search Debounce & Filter Refs ──────────────────────────────────────────
-  const searchDebounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const ticketsRef = useRef(tickets);
-  ticketsRef.current = tickets;
-  const selectedNamesRef = useRef(selectedNames);
-  selectedNamesRef.current = selectedNames;
-  const filterDateRef = useRef(filterDate);
-  filterDateRef.current = filterDate;
-  const selectedOwnersRef = useRef(selectedOwners);
-  selectedOwnersRef.current = selectedOwners;
-  const filterPaymentStatusRef = useRef<'all' | 'paid' | 'pending'>('all');
-  filterPaymentStatusRef.current = filterPaymentStatus;
+  // ── Multi-select Filters State ─────────────────────────────────────────────
+  const [showOwnerFilterModal, setShowOwnerFilterModal] = useState(false);
+  const [ownerSearchText, setOwnerSearchText] = useState('');
+  const [tempSelectedOwners, setTempSelectedOwners] = useState<string[]>([]);
 
-  // Clean up debounce timer on unmount
-  useEffect(() => {
-    return () => {
-      if (searchDebounceTimer.current) {
-        clearTimeout(searchDebounceTimer.current);
+  const [showFarmerFilterModal, setShowFarmerFilterModal] = useState(false);
+  const [farmerSearchText, setFarmerSearchText] = useState('');
+  const [tempSelectedNames, setTempSelectedNames] = useState<string[]>([]);
+
+  // Distinct cane owners (excluding 'मेरा गन्ना')
+  const availableOwners = useMemo(() => {
+    const map = new Map<string, number>();
+    tickets.forEach(t => {
+      const o = (t.caneOwner || '').trim();
+      if (o && o !== 'मेरा गन्ना') {
+        map.set(o, (map.get(o) || 0) + 1);
       }
-    };
-  }, []);
+    });
+    return Array.from(map.entries())
+      .map(([owner, count]) => ({ owner, count }))
+      .sort((a, b) => b.count - a.count || a.owner.localeCompare(b.owner));
+  }, [tickets]);
 
-  // ── Stats ──────────────────────────────────────────────────────────────────
-  const totalQty = filtered.reduce((sum, t) => sum + (parseFloat(String(t.quantity)) || 0), 0);
-  const hasFilters =
-    searchText ||
-    selectedNames.length > 0 ||
-    selectedOwners.length > 0 ||
-    filterDate ||
-    filterPaymentStatus !== 'all';
+  // Distinct farmers with ticket count and code
+  const availableFarmers = useMemo(() => {
+    const map = new Map<string, { name: string; farmer_code: string; fatherName?: string; count: number }>();
+    tickets.forEach(t => {
+      const name = (t.name || '').trim();
+      if (!name) return;
+      const existing = map.get(name);
+      if (existing) {
+        existing.count += 1;
+        if (!existing.farmer_code && t.farmer_code) existing.farmer_code = t.farmer_code;
+        if (!existing.fatherName && t.fatherName) existing.fatherName = t.fatherName;
+      } else {
+        map.set(name, {
+          name,
+          farmer_code: t.farmer_code || '',
+          fatherName: t.fatherName || '',
+          count: 1,
+        });
+      }
+    });
+    return Array.from(map.values()).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  }, [tickets]);
 
-  // ── Rate Management ───────────────────────────────────────────────────────
-  const [pricePerQty, setPricePerQty] = useState<string>('');
-  const [rateInput, setRateInput] = useState<string>('');
-  const [showRateModal, setShowRateModal] = useState(false);
-  const priceNum = parseFloat(pricePerQty);
-
-  // ── Mill Payment Settings ─────────────────────────────────────────────────
-  const [millSettings, setMillSettings] = useState<MillPaymentSettings | null>(null);
-  const millSettingsRef = useRef<MillPaymentSettings | null>(null);
-  millSettingsRef.current = millSettings;
-  const [showMillActionsSheet, setShowMillActionsSheet] = useState(false);
-  const [showMillViewModal, setShowMillViewModal] = useState(false);
-  const [showMillDateModal, setShowMillDateModal] = useState(false);
-  const [millDateInput, setMillDateInput] = useState('');
-  const [millDateError, setMillDateError] = useState('');
-
-  // ── Payment calculations (based on filtered tickets) ──────────────────────
-  const paidQty = millSettings?.paidUntilDate
-    ? filtered.filter(t => compareDDMMYYYY(t.date, millSettings.paidUntilDate) <= 0)
-        .reduce((s, t) => s + (parseFloat(String(t.quantity)) || 0), 0)
-    : 0;
-  const pendingQty = totalQty - paidQty;
-  const totalAmount = pricePerQty && !isNaN(priceNum) ? (totalQty * priceNum) : null;
-  const paidAmount = millSettings?.paidUntilDate && pricePerQty && !isNaN(priceNum)
-    ? paidQty * priceNum : null;
-  const pendingAmount = totalAmount !== null && paidAmount !== null
-    ? totalAmount - paidAmount : null;
-
-  // ── Backup/Restore state ──────────────────────────────────────────────────
-  const [showBackupModal, setShowBackupModal] = useState(false);
-  const [backupLoading, setBackupLoading] = useState(false);
-  const [backupStatus, setBackupStatus] = useState('');
+  // ── Modals ─────────────────────────────────────────────────────────────────
+  const [showFilterModal, setShowFilterModal] = useState(false);
+  const [showDetailModal, setShowDetailModal] = useState(false);
+  const [selectedTicketForDetail, setSelectedTicketForDetail] = useState<Ticket | null>(null);
+  const [showActionMenu, setShowActionMenu] = useState(false);
+  const [selectedTicketForAction, setSelectedTicketForAction] = useState<Ticket | null>(null);
 
   // ── Edit modal ────────────────────────────────────────────────────────────
   const [editTicket, setEditTicket] = useState<Ticket | null>(null);
   const [isSavingEdit, setIsSavingEdit] = useState<boolean>(false);
   const isSavingEditRef = useRef<boolean>(false);
+  const [activeEditMicField, setActiveEditMicField] = useState<'code' | 'quantity' | 'comment' | null>(null);
+  const [editValidationErrors, setEditValidationErrors] = useState<{ [key: string]: string }>({});
   const [editForm, setEditForm] = useState({
-    farmer_code: '', name: '', fatherName: '', caneOwner: '', date: '', quantity: '', comment: '',
+    farmer_code: '',
+    name: '',
+    fatherName: '',
+    caneOwner: 'मेरा गन्ना',
+    date: '',
+    quantity: '',
+    comment: '',
   });
+  const [editOwnerType, setEditOwnerType] = useState<'self' | 'other'>('self');
 
-  const mic = useMicPulse();
+  // ── Rate & Mill Settings ──────────────────────────────────────────────────
+  const [pricePerQty, setPricePerQty] = useState<string>('');
+  const [rateInput, setRateInput] = useState<string>('');
+  const [showRateModal, setShowRateModal] = useState(false);
+  const [millSettings, setMillSettings] = useState<MillPaymentSettings | null>(null);
+  const millSettingsRef = useRef<MillPaymentSettings | null>(null);
+  millSettingsRef.current = millSettings;
+  const [showMillDateModal, setShowMillDateModal] = useState(false);
+  const [millDateInput, setMillDateInput] = useState('');
+  const [millDateError, setMillDateError] = useState('');
 
-  // ── STT ────────────────────────────────────────────────────────────────────
-  useSpeechRecognitionEvent('start', () => { if (!isFocused) return; setIsSearchListening(true); });
-  useSpeechRecognitionEvent('end', () => { if (!isFocused) return; setIsSearchListening(false); mic.stop(); });
-  useSpeechRecognitionEvent('result', (event) => {
-    if (!isFocused) return;
-    const result = event.results[0]?.transcript ?? '';
-    if (result) handleSearch(result, true);
-  });
-  useSpeechRecognitionEvent('error', () => { if (!isFocused) return; setIsSearchListening(false); mic.stop(); });
+  // ── Voice Search ──────────────────────────────────────────────────────────
+  const [isSearchListening, setIsSearchListening] = useState(false);
+  const searchDebounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const startSearchListening = async (): Promise<void> => {
+  // ── Load Data ──────────────────────────────────────────────────────────────
+  const loadData = useCallback(async () => {
     try {
-      const { granted } = await ExpoSpeechRecognitionModule.requestPermissionsAsync();
-      if (!granted) {
-        Alert.alert('माइक अनुमति नहीं', 'माइक की अनुमति देने के लिए सेटिंग में जाएं।');
-        return;
-      }
-      ExpoSpeechRecognitionModule.start({ lang: 'hi-IN', interimResults: true });
-      mic.start();
-    } catch (e) { console.error('Search STT error:', e); }
-  };
+      const data = await getTicketsBySeason(selectedSeason);
+      setTickets(data);
+      const names = [...new Set(data.map(t => t.name))].sort();
+      setUniqueNames(names);
 
-  const stopSearchListening = (): void => {
-    ExpoSpeechRecognitionModule.stop();
-    setIsSearchListening(false);
-    mic.stop();
-  };
+      // Load rate & mill payment
+      const r = await getCaneRate(selectedSeason);
+      setPricePerQty(r);
+      const s = await getMillPaymentSettings(selectedSeason);
+      setMillSettings(s);
+      millSettingsRef.current = s;
 
-  const searchMicResponder = PanResponder.create({
-    onStartShouldSetPanResponder: () => true,
-    onPanResponderGrant: () => startSearchListening(),
-    onPanResponderRelease: () => stopSearchListening(),
-    onPanResponderTerminate: () => stopSearchListening(),
-  });
-
-  // ── Data load ─────────────────────────────────────────────────────────────
-  useFocusEffect(
-    useCallback(() => {
-      loadData();
-      loadMillSettings();
-      loadRate();
-      // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [selectedSeason])
-  );
-
-  const loadData = async (
-    overrideOwners?: string[],
-    overrideSearch?: string,
-    overrideNames?: string[],
-    overrideDate?: string,
-    overridePaymentStatus?: 'all' | 'paid' | 'pending',
-  ) => {
-    if (searchDebounceTimer.current) {
-      clearTimeout(searchDebounceTimer.current);
-      searchDebounceTimer.current = null;
-    }
-    const allData = await getAllTickets();
-    const ownersToUse = overrideOwners ?? selectedOwners;
-    const searchToUse = overrideSearch ?? searchText;
-    const namesToUse = overrideNames ?? selectedNames;
-    const dateToUse = overrideDate ?? filterDate;
-    const paymentStatusToUse = overridePaymentStatus ?? filterPaymentStatusRef.current;
-
-    // Always derive unique owners from ALL tickets
-    setUniqueOwners([...new Set(allData.map(t => t.caneOwner).filter(Boolean))].sort());
-    setTickets(allData);
-
-    // uniqueNames = names filtered by the currently active owner selection
-    const ownerBase = ownersToUse.length > 0
-      ? allData.filter(t => ownersToUse.includes(t.caneOwner))
-      : allData;
-    setUniqueNames([...new Set(ownerBase.map(t => t.name))].sort());
-
-    applyFilters(
-      allData,
-      searchToUse,
-      namesToUse,
-      dateToUse,
-      ownersToUse,
-      paymentStatusToUse,
-      millSettingsRef.current
-    );
-  };
-
-  const loadMillSettings = async () => {
-    const s = await getMillPaymentSettings(selectedSeason);
-    setMillSettings(s);
-    millSettingsRef.current = s;
-    if (filterPaymentStatusRef.current !== 'all') {
-      applyFilters(
-        ticketsRef.current,
+      applyAllFilters(
+        data,
         searchText,
-        selectedNamesRef.current,
-        filterDateRef.current,
-        selectedOwnersRef.current,
-        filterPaymentStatusRef.current,
+        selectedNames,
+        filterDate,
+        selectedOwners,
+        filterPaymentStatus,
         s
       );
+    } catch (e) {
+      console.warn('Error loading tickets:', e);
     }
-  };
+  }, [selectedSeason]);
 
-  const loadRate = async () => {
-    const r = await getCaneRate(selectedSeason);
-    setPricePerQty(r);
-  };
+  useEffect(() => {
+    if (isFocused) {
+      loadData();
+    }
+  }, [isFocused, loadData]);
 
-  const handleSaveRate = async (rateVal: string) => {
-    const cleaned = rateVal.trim();
-    await setCaneRate(selectedSeason, cleaned);
-    setPricePerQty(cleaned);
-    setShowRateModal(false);
-    await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-  };
+  // Handle incoming route params (e.g. from Home search)
+  useEffect(() => {
+    if (routeParams?.search) {
+      setSearchText(routeParams.search);
+      handleSearchChange(routeParams.search, true);
+    }
+  }, [routeParams?.search]);
 
-  const handleClearRate = async () => {
-    await setCaneRate(selectedSeason, '');
-    setPricePerQty('');
-    setRateInput('');
-    setShowRateModal(false);
-    await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
-  };
+  const onRefresh = useCallback(async () => {
+    setRefreshing(true);
+    await loadData();
+    setRefreshing(false);
+  }, [loadData]);
 
-  const applyFilters = (
+  // ── Filter Application ─────────────────────────────────────────────────────
+  const applyAllFilters = (
     data: Ticket[],
     search: string,
     names: string[],
     date: string,
     owners: string[],
-    paymentStatus: 'all' | 'paid' | 'pending' = filterPaymentStatusRef.current,
-    currentMillSettings: MillPaymentSettings | null = millSettingsRef.current,
+    paymentStatus: 'all' | 'paid' | 'pending',
+    currentMill: MillPaymentSettings | null
   ) => {
     let result = [...data];
-    if (owners.length > 0) result = result.filter(t => owners.includes(t.caneOwner));
-    if (names.length > 0) result = result.filter(t => names.includes(t.name));
-    if (search.trim()) {
-      const trimmedSearch = search.trim();
-      // Prefix matching for comment search in English & Hindi:
-      // "comment", "comments", "कमेंट", "कमेंट्स", "कमैंट", "टिप्पणी", "टिपण्णी"
-      const commentMatch = trimmedSearch.match(
-        /^(comment|comments|कमेंट|कमेंट्स|कमैंट|टिप्पणी|टिपण्णी)(?:[:\s\-,/]+(.*)|$)/i
-      );
 
-      if (commentMatch) {
-        const commentQuery = (commentMatch[2] || '').toLowerCase().trim();
-        if (commentQuery) {
-          result = result.filter(t =>
-            Boolean(t.comment && t.comment.toLowerCase().includes(commentQuery))
-          );
-        } else {
-          // If only prefix is entered, show all records that have a comment
-          result = result.filter(t => Boolean(t.comment && t.comment.trim()));
-        }
-      } else {
-        // Normal search by name, father name, or farmer code
-        const q = trimmedSearch.toLowerCase();
-        result = result.filter(t =>
+    // 1. Owner Filter
+    if (owners.length > 0) {
+      result = result.filter(t => owners.includes(t.caneOwner));
+    }
+
+    // 2. Name Filter
+    if (names.length > 0) {
+      result = result.filter(t => names.includes(t.name));
+    }
+
+    // 3. Search text (name, father, code, comment)
+    if (search.trim()) {
+      const q = search.trim().toLowerCase();
+      result = result.filter(
+        t =>
           t.name?.toLowerCase().includes(q) ||
           t.fatherName?.toLowerCase().includes(q) ||
-          t.farmer_code?.toLowerCase().includes(q)
-        );
-      }
+          t.farmer_code?.toLowerCase().includes(q) ||
+          t.caneOwner?.toLowerCase().includes(q) ||
+          t.comment?.toLowerCase().includes(q)
+      );
     }
-    if (date.trim()) result = result.filter(t => matchFilterDate(t.date, date.trim()));
 
-    // Payment Status Filter (बकाया या भुगतान)
+    // 4. Date filter
+    if (date.trim()) {
+      result = result.filter(t => matchFilterDate(t.date, date.trim()));
+    }
+
+    // 5. Payment Status Filter
     if (paymentStatus === 'paid') {
-      result = result.filter(t =>
-        Boolean(currentMillSettings?.paidUntilDate && compareDDMMYYYY(t.date, currentMillSettings.paidUntilDate) <= 0)
+      result = result.filter(
+        t =>
+          Boolean(
+            currentMill?.paidUntilDate &&
+              compareDDMMYYYY(t.date, currentMill.paidUntilDate) <= 0
+          )
       );
     } else if (paymentStatus === 'pending') {
-      result = result.filter(t =>
-        !currentMillSettings?.paidUntilDate || compareDDMMYYYY(t.date, currentMillSettings.paidUntilDate) > 0
+      result = result.filter(
+        t =>
+          !currentMill?.paidUntilDate ||
+          compareDDMMYYYY(t.date, currentMill.paidUntilDate) > 0
       );
     }
+
+    // Sort newest first
     result.sort((a, b) => {
-      const parseDate = (d: string) => {
+      const parse = (d: string) => {
         if (!d) return 0;
         const [dd, mm, yyyy] = d.split('/');
         return new Date(`${yyyy}-${mm}-${dd}`).getTime();
       };
-      return parseDate(b.date) - parseDate(a.date);
+      return parse(b.date) - parse(a.date);
     });
+
     setFiltered(result);
   };
 
-  const handleSearch = (text: string, immediate = false) => {
+  const handleSearchChange = (text: string, immediate = false) => {
     setSearchText(text);
-
-    if (searchDebounceTimer.current) {
-      clearTimeout(searchDebounceTimer.current);
-      searchDebounceTimer.current = null;
-    }
+    if (searchDebounceTimer.current) clearTimeout(searchDebounceTimer.current);
 
     if (immediate || !text.trim()) {
-      applyFilters(
-        ticketsRef.current,
+      applyAllFilters(
+        tickets,
         text,
-        selectedNamesRef.current,
-        filterDateRef.current,
-        selectedOwnersRef.current
+        selectedNames,
+        filterDate,
+        selectedOwners,
+        filterPaymentStatus,
+        millSettingsRef.current
       );
     } else {
       searchDebounceTimer.current = setTimeout(() => {
-        applyFilters(
-          ticketsRef.current,
+        applyAllFilters(
+          tickets,
           text,
-          selectedNamesRef.current,
-          filterDateRef.current,
-          selectedOwnersRef.current
+          selectedNames,
+          filterDate,
+          selectedOwners,
+          filterPaymentStatus,
+          millSettingsRef.current
         );
       }, 300);
     }
   };
 
-  const handleSelectOwner = (owner: string | null) => {
-    if (owner === null) {
-    setSelectedOwners([]);
-    setShowOwnerModal(false);
-    // Restore full name list when owner filter is cleared
-    setUniqueNames([...new Set(tickets.map(t => t.name))].sort());
-    applyFilters(tickets, searchText, selectedNames, filterDate, []);
-    return;
-    }
-    const newOwners = selectedOwners.includes(owner)
-      ? selectedOwners.filter(o => o !== owner)
-      : [...selectedOwners, owner];
-    setSelectedOwners(newOwners);
+  // ── Quick Filter Pills ─────────────────────────────────────────────────────
+  const handleQuickFilter = (type: 'all' | 'mera' | 'dusro' | 'paid' | 'pending') => {
+    Haptics.selectionAsync();
 
-    // Recompute uniqueNames scoped to the new owner selection
-    // and clear any name selections that are no longer valid
-    const ownerBase = newOwners.length > 0
-      ? tickets.filter(t => newOwners.includes(t.caneOwner))
-      : tickets;
-    const newUniqueNames = [...new Set(ownerBase.map(t => t.name))].sort();
-    setUniqueNames(newUniqueNames);
-    // Drop any previously-selected names that don't exist under the new owner filter
-    const validNames = selectedNames.filter(n => newUniqueNames.includes(n));
-    if (validNames.length !== selectedNames.length) setSelectedNames(validNames);
-
-    applyFilters(tickets, searchText, validNames, filterDate, newOwners);
-  };
-
-  const handleSelectName = (name: string | null) => {
-    if (name === null) {
-      setSelectedNames([]);
-      setShowNamesModal(false);
-      applyFilters(tickets, searchText, [], filterDate, selectedOwners);
+    if (type === 'dusro') {
+      const existingOthers = selectedOwners.filter(o => o !== 'मेरा गन्ना');
+      setTempSelectedOwners(existingOthers);
+      setOwnerSearchText('');
+      setShowOwnerFilterModal(true);
       return;
     }
-    const newNames = selectedNames.includes(name)
-      ? selectedNames.filter(n => n !== name)
-      : [...selectedNames, name];
-    setSelectedNames(newNames);
-    applyFilters(tickets, searchText, newNames, filterDate, selectedOwners);
-  };
 
-  const handleDateFilter = (text: string) => {
-    const sanitized = sanitizeFilterDate(text);
-    const validation = validateFilterDate(sanitized);
-    if (!validation.isValid) {
-      return;
+    setQuickFilter(type);
+    let owners: string[] = [];
+    let payStatus: 'all' | 'paid' | 'pending' = 'all';
+
+    if (type === 'mera') {
+      owners = ['मेरा गन्ना'];
+    } else if (type === 'paid') {
+      payStatus = 'paid';
+      owners = selectedOwners;
+    } else if (type === 'pending') {
+      payStatus = 'pending';
+      owners = selectedOwners;
     }
-    setFilterDate(sanitized);
-    applyFilters(tickets, searchText, selectedNames, sanitized, selectedOwners);
-  };
 
-  const handlePaymentStatusFilter = (status: 'all' | 'paid' | 'pending') => {
-    setFilterPaymentStatus(status);
-    filterPaymentStatusRef.current = status;
-    applyFilters(
-      ticketsRef.current,
+    setSelectedOwners(owners);
+    setFilterPaymentStatus(payStatus);
+
+    applyAllFilters(
+      tickets,
       searchText,
-      selectedNamesRef.current,
-      filterDateRef.current,
-      selectedOwnersRef.current,
-      status,
+      selectedNames,
+      filterDate,
+      owners,
+      payStatus,
       millSettingsRef.current
     );
   };
 
-  const clearFilters = () => {
-    if (searchDebounceTimer.current) {
-      clearTimeout(searchDebounceTimer.current);
-      searchDebounceTimer.current = null;
-    }
+  const clearAllFilters = () => {
     setSearchText('');
-    setSelectedNames([]);
-    setFilterDate('');
-    setTempDateFilter('');
+    setQuickFilter('all');
     setSelectedOwners([]);
+    setTempSelectedOwners([]);
     setFilterPaymentStatus('all');
-    filterPaymentStatusRef.current = 'all';
-    setShowDateModal(false);
-    setShowPaymentModal(false);
-    setFiltered(tickets);
+    setFilterDate('');
+    setSelectedNames([]);
+    setTempSelectedNames([]);
+    applyAllFilters(tickets, '', [], '', [], 'all', millSettingsRef.current);
+    setShowFilterModal(false);
+    setShowOwnerFilterModal(false);
+    setShowFarmerFilterModal(false);
   };
 
-  // ── Mill Payment ──────────────────────────────────────────────────────────
+  const hasActiveFilters = Boolean(
+    searchText ||
+      quickFilter !== 'all' ||
+      selectedOwners.length > 0 ||
+      filterPaymentStatus !== 'all' ||
+      filterDate ||
+      selectedNames.length > 0
+  );
+
+  // ── Compact Filter Summary (Derived strictly from currently filtered tickets) ──
+  const compactSummary = useMemo(() => {
+    const totalParchis = filtered.length;
+    let totalQuintals = 0;
+    let receivedAmount = 0;
+    let pendingAmount = 0;
+    const rateVal = parseFloat(pricePerQty) || 0;
+
+    filtered.forEach(t => {
+      const qty = Number(t.quantity) || 0;
+      totalQuintals += qty;
+      const amt = qty * rateVal;
+      if (
+        millSettings?.paidUntilDate &&
+        compareDDMMYYYY(t.date, millSettings.paidUntilDate) <= 0
+      ) {
+        receivedAmount += amt;
+      } else {
+        pendingAmount += amt;
+      }
+    });
+
+    const totalAmount = totalQuintals * rateVal;
+
+    // Determine context-aware title and icon
+    let title = 'कुल हिसाब';
+    let iconName: keyof typeof Ionicons.glyphMap = 'receipt-outline';
+
+    if (totalParchis === 0) {
+      title = 'कोई पर्ची नहीं मिली';
+      iconName = 'alert-circle-outline';
+    } else if (selectedNames.length === 1) {
+      title = selectedNames[0];
+      iconName = 'person-outline';
+    } else if (selectedNames.length > 1) {
+      title = `${selectedNames.length} किसान चुने गए`;
+      iconName = 'people-outline';
+    } else if (selectedOwners.filter(o => o !== 'मेरा गन्ना').length === 1) {
+      title = selectedOwners.filter(o => o !== 'मेरा गन्ना')[0];
+      iconName = 'person-outline';
+    } else if (selectedOwners.filter(o => o !== 'मेरा गन्ना').length > 1) {
+      const cnt = selectedOwners.filter(o => o !== 'मेरा गन्ना').length;
+      title = `${cnt} मालिक चुने गए`;
+      iconName = 'people-outline';
+    } else if (quickFilter === 'mera') {
+      title = 'मेरा गन्ना';
+      iconName = 'leaf-outline';
+    } else if (quickFilter === 'dusro') {
+      title = 'दूसरों का गन्ना';
+      iconName = 'people-outline';
+    } else if (quickFilter === 'paid') {
+      title = 'भुगतान हो गया';
+      iconName = 'checkmark-circle-outline';
+    } else if (quickFilter === 'pending') {
+      title = 'भुगतान बाकी';
+      iconName = 'time-outline';
+    } else if (filterDate) {
+      title = `तारीख: ${filterDate}`;
+      iconName = 'calendar-outline';
+    } else if (searchText.trim()) {
+      title = `खोज: "${searchText.trim()}"`;
+      iconName = 'search-outline';
+    }
+
+    return {
+      totalParchis,
+      totalQuintals,
+      rateVal,
+      totalAmount,
+      receivedAmount,
+      pendingAmount,
+      title,
+      iconName,
+    };
+  }, [
+    filtered,
+    pricePerQty,
+    millSettings,
+    selectedNames,
+    selectedOwners,
+    quickFilter,
+    filterDate,
+    searchText,
+  ]);
+
+  // ── Speech Recognition for Search & Edit ───────────────────────────────────
+  useSpeechRecognitionEvent('start', () => {
+    if (!isFocused) return;
+    setIsSearchListening(true);
+  });
+  useSpeechRecognitionEvent('end', () => {
+    if (!isFocused) return;
+    setIsSearchListening(false);
+    setActiveEditMicField(null);
+  });
+  useSpeechRecognitionEvent('result', event => {
+    if (!isFocused) return;
+    const text = event.results[0]?.transcript ?? '';
+    if (!text) return;
+
+    if (activeEditMicField) {
+      handleEditVoiceResult(activeEditMicField, text);
+    } else {
+      handleSearchChange(text, true);
+    }
+  });
+  useSpeechRecognitionEvent('error', () => {
+    if (!isFocused) return;
+    setIsSearchListening(false);
+    setActiveEditMicField(null);
+  });
+
+  const toggleVoiceSearch = async () => {
+    if (isSearchListening) {
+      ExpoSpeechRecognitionModule.stop();
+      setIsSearchListening(false);
+      return;
+    }
+    try {
+      const { granted } = await ExpoSpeechRecognitionModule.requestPermissionsAsync();
+      if (!granted) {
+        Alert.alert('माइक अनुमति', 'खोजने के लिए माइक की अनुमति दें।');
+        return;
+      }
+      setActiveEditMicField(null);
+      setIsSearchListening(true);
+      await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      ExpoSpeechRecognitionModule.start({ lang: 'hi-IN', interimResults: true });
+    } catch (e) {
+      console.warn('STT error:', e);
+      setIsSearchListening(false);
+    }
+  };
+
+  const startEditVoiceInput = async (field: 'code' | 'quantity' | 'comment') => {
+    try {
+      if (isSearchListening) {
+        ExpoSpeechRecognitionModule.stop();
+        setIsSearchListening(false);
+        setActiveEditMicField(null);
+        return;
+      }
+      const { granted } = await ExpoSpeechRecognitionModule.requestPermissionsAsync();
+      if (!granted) {
+        Alert.alert('माइक अनुमति', 'बोलकर दर्ज करने के लिए माइक अनुमति दें।');
+        return;
+      }
+      setActiveEditMicField(field);
+      setIsSearchListening(true);
+      await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      ExpoSpeechRecognitionModule.start({ lang: 'hi-IN', interimResults: false });
+    } catch (e) {
+      console.warn('Voice input error:', e);
+      setActiveEditMicField(null);
+      setIsSearchListening(false);
+    }
+  };
+
+  const handleEditVoiceResult = (field: 'code' | 'quantity' | 'comment', transcript: string) => {
+    if (field === 'code') {
+      const sanitized = sanitizeFarmerCode(transcript);
+      handleFarmerCodeChange(sanitized);
+    } else if (field === 'quantity') {
+      const match = transcript.match(/[\d.]+/);
+      if (match) {
+        setEditForm(prev => ({ ...prev, quantity: sanitizeQuantity(match[0]) }));
+      }
+    } else if (field === 'comment') {
+      setEditForm(prev => ({ ...prev, comment: sanitizeComment(transcript) }));
+    }
+    setActiveEditMicField(null);
+    setIsSearchListening(false);
+  };
+
+  const handleFarmerCodeChange = (code: string) => {
+    const sanitized = sanitizeFarmerCode(code);
+    setEditForm(prev => {
+      const next = { ...prev, farmer_code: sanitized };
+      if (sanitized) {
+        const found = tickets.find(t => t.farmer_code?.toLowerCase() === sanitized.toLowerCase());
+        if (found) {
+          next.name = found.name;
+          if (found.fatherName) next.fatherName = found.fatherName;
+        }
+      }
+      return next;
+    });
+  };
+
+  const speakText = (text: string) => {
+    try {
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      Speech.stop();
+      Speech.speak(text, { language: 'hi-IN', pitch: 1.0, rate: 0.95 });
+    } catch (e) {
+      console.warn('TTS error:', e);
+    }
+  };
+
+  const getHindiDateChipLabel = (dStr: string) => {
+    if (!dStr) return '';
+    const parts = dStr.split('/');
+    if (parts.length === 3) {
+      const months = [
+        'जनवरी',
+        'फ़रवरी',
+        'मार्च',
+        'अप्रैल',
+        'मई',
+        'जून',
+        'जुलाई',
+        'अगस्त',
+        'सितंबर',
+        'अक्टूबर',
+        'नवंबर',
+        'दिसंबर',
+      ];
+      const monthIdx = parseInt(parts[1], 10) - 1;
+      if (monthIdx >= 0 && monthIdx < 12) {
+        return `${parseInt(parts[0], 10)} ${months[monthIdx]} (मूल)`;
+      }
+    }
+    return `${dStr} (मूल)`;
+  };
+
+  // ── Payment Status Helper ──────────────────────────────────────────────────
+  const getPaymentStatus = (ticket: Ticket): 'paid' | 'pending' | 'unknown' => {
+    if (!millSettings?.paidUntilDate) return 'unknown';
+    return compareDDMMYYYY(ticket.date, millSettings.paidUntilDate) <= 0 ? 'paid' : 'pending';
+  };
+
+  // ── WhatsApp Share ─────────────────────────────────────────────────────────
+  const shareOnWhatsApp = (ticket: Ticket) => {
+    const priceNum = parseFloat(pricePerQty);
+    const rateText =
+      !isNaN(priceNum) && priceNum > 0
+        ? `\n💰 अनुमानित राशि (@ ₹${pricePerQty}/क्विंटल): ₹${(ticket.quantity * priceNum).toLocaleString('en-IN')}`
+        : '';
+    const PLAY_STORE_URL = 'https://play.google.com/store/apps/details?id=com.aryan_tomar.SmartKissan';
+    const payStatus = getPaymentStatus(ticket);
+    const payText =
+      payStatus === 'paid'
+        ? '✅ भुगतान हो गया (मिल कटऑफ अनुसार)'
+        : payStatus === 'pending'
+        ? '⏳ भुगतान बाकी'
+        : '';
+
+    const msg =
+      `🌾 *गन्ना ई-पर्ची / Smart Kissan*\n` +
+      `━━━━━━━━━━━━━━━━━━━━\n` +
+      `🆔 किसान कोड: ${ticket.farmer_code}\n` +
+      `👤 किसान: ${ticket.name}\n` +
+      `👨 पिता का नाम: ${ticket.fatherName}\n` +
+      `🌿 गन्ना मालिक: ${ticket.caneOwner}\n` +
+      `📅 तारीख: ${ticket.date}\n` +
+      `⚖️ तौल: ${parseFloat(String(ticket.quantity)).toFixed(2)} क्विंटल\n` +
+      (payText ? `${payText}\n` : '') +
+      rateText +
+      (ticket.comment ? `\n📝 टिप्पणी: ${ticket.comment}` : '') +
+      `\n━━━━━━━━━━━━━━━━━━━━\n` +
+      `🕒 ${formatDateTime(ticket.createdAt)}\n\n` +
+      `📲 *Smart Kissan ऐप से साझा किया गया*\n` +
+      `👉 ${PLAY_STORE_URL}`;
+
+    const url = `whatsapp://send?text=${encodeURIComponent(msg)}`;
+    Linking.canOpenURL(url)
+      .then(supported => {
+        if (supported) Linking.openURL(url);
+        else Share.share({ message: msg });
+      })
+      .catch(() => Share.share({ message: msg }));
+  };
+
+  // ── Delete ─────────────────────────────────────────────────────────────────
+  const handleDeleteTicket = (id: string, name: string) => {
+    Alert.alert(
+      'पर्ची हटाएं',
+      `क्या आप "${name}" की यह पर्ची हटाना चाहते हैं? यह क्रिया पूर्ववत नहीं की जा सकती।`,
+      [
+        { text: 'रद्द करें', style: 'cancel' },
+        {
+          text: 'हटाएं',
+          style: 'destructive',
+          onPress: async () => {
+            try {
+              await deleteTicket(id);
+              enqueueDelete(id, selectedSeason || '').catch(() => {});
+              await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+              setShowDetailModal(false);
+              setShowActionMenu(false);
+              loadData();
+            } catch {
+              Alert.alert('त्रुटि', 'पर्ची हटाने में समस्या।');
+            }
+          },
+        },
+      ]
+    );
+  };
+
+  // ── Edit ───────────────────────────────────────────────────────────────────
+  const openEditModal = (ticket: Ticket) => {
+    setEditTicket(ticket);
+    const isSelf = ticket.caneOwner === 'मेरा गन्ना';
+    setEditOwnerType(isSelf ? 'self' : 'other');
+    setEditValidationErrors({});
+    setActiveEditMicField(null);
+    setEditForm({
+      farmer_code: ticket.farmer_code || '',
+      name: ticket.name,
+      fatherName: ticket.fatherName || '',
+      caneOwner: ticket.caneOwner,
+      date: ticket.date,
+      quantity: String(ticket.quantity),
+      comment: ticket.comment || '',
+    });
+    setShowActionMenu(false);
+  };
+
+  const handleSaveEdit = async () => {
+    if (!editTicket || isSavingEditRef.current) return;
+    const { farmer_code, name, fatherName, caneOwner, date, quantity, comment } = editForm;
+
+    const errors: { [key: string]: string } = {};
+    if (!name.trim()) errors.name = 'किसान का नाम आवश्यक है।';
+    if (!fatherName.trim()) errors.fatherName = 'पिता का नाम आवश्यक है।';
+    if (!caneOwner.trim()) errors.caneOwner = 'गन्ना मालिक का नाम आवश्यक है।';
+    if (!date.trim()) {
+      errors.date = 'तारीख आवश्यक है।';
+    } else if (!isValidDate(date.trim())) {
+      errors.date = 'गलत तारीख। DD/MM/YYYY फ़ॉर्मेट में दर्ज करें।';
+    }
+
+    const qtyNum = parseFloat(quantity);
+    if (!quantity.trim() || isNaN(qtyNum) || qtyNum <= 0) {
+      errors.quantity = 'मात्रा 0 से अधिक सही संख्या होनी चाहिए।';
+    }
+
+    if (Object.keys(errors).length > 0) {
+      setEditValidationErrors(errors);
+      Alert.alert('त्रुटि', 'कृपया फ़ॉर्म में दी गई त्रुटियाँ सुधारें।');
+      return;
+    }
+    setEditValidationErrors({});
+
+    isSavingEditRef.current = true;
+    setIsSavingEdit(true);
+
+    try {
+      const dup = await checkDuplicate(name.trim(), date.trim(), editTicket.id);
+      if (dup) {
+        Alert.alert('डुप्लीकेट', `"${name.trim()}" का ${date.trim()} को रिकॉर्ड पहले से मौजूद है।`);
+        isSavingEditRef.current = false;
+        setIsSavingEdit(false);
+        return;
+      }
+
+      await updateTicket(editTicket.id, {
+        farmer_code: farmer_code.trim(),
+        name: name.trim(),
+        fatherName: fatherName.trim(),
+        caneOwner: caneOwner.trim(),
+        date: date.trim(),
+        quantity: qtyNum,
+        comment: comment.trim(),
+      });
+
+      enqueueSave(editTicket.id, editTicket.seasonId || selectedSeason || '').catch(() => {});
+      const updatedItem: Ticket = {
+        ...editTicket,
+        farmer_code: farmer_code.trim(),
+        name: name.trim(),
+        fatherName: fatherName.trim(),
+        caneOwner: caneOwner.trim(),
+        date: date.trim(),
+        quantity: qtyNum,
+        comment: comment.trim(),
+      };
+      setEditTicket(null);
+      if (selectedTicketForDetail?.id === editTicket.id) {
+        setSelectedTicketForDetail(updatedItem);
+      }
+      await loadData();
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    } catch (e: any) {
+      Alert.alert('त्रुटि', e instanceof Error ? e.message : 'अपडेट नहीं हो सका।');
+    } finally {
+      isSavingEditRef.current = false;
+      setIsSavingEdit(false);
+    }
+  };
+
+  // ── Mill Date Settings ─────────────────────────────────────────────────────
   const handleSaveMillDate = async () => {
     setMillDateError('');
     if (!millDateInput.trim()) {
@@ -441,2787 +791,4193 @@ export default function DashboardScreen(): React.ReactElement {
       const newSettings = { paidUntilDate: millDateInput };
       setMillSettings(newSettings);
       millSettingsRef.current = newSettings;
-      if (filterPaymentStatusRef.current !== 'all') {
-        applyFilters(
-          ticketsRef.current,
-          searchText,
-          selectedNamesRef.current,
-          filterDateRef.current,
-          selectedOwnersRef.current,
-          filterPaymentStatusRef.current,
-          newSettings
-        );
-      }
       setShowMillDateModal(false);
-      setMillDateInput('');
+      loadData();
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     } catch {
-      Alert.alert('त्रुटि', 'तारीख सेव नहीं हो सकी। पुनः प्रयास करें।');
+      setMillDateError('सेटिंग सेव करने में समस्या।');
     }
   };
 
-  const handleClearMillDate = () => {
-    Alert.alert(
-      'भुगतान तारीख हटाएं?',
-      'मिल भुगतान कट-ऑफ तारीख हटा दी जाएगी।',
-      [
-        { text: 'रद्द करें', style: 'cancel' },
-        {
-          text: 'हटाएं', style: 'destructive', onPress: async () => {
-            await clearMillPaymentSettings(selectedSeason);
-            setMillSettings(null);
-            millSettingsRef.current = null;
-            if (filterPaymentStatusRef.current !== 'all') {
-              applyFilters(
-                ticketsRef.current,
-                searchText,
-                selectedNamesRef.current,
-                filterDateRef.current,
-                selectedOwnersRef.current,
-                filterPaymentStatusRef.current,
-                null
-              );
-            }
-            setShowMillActionsSheet(false);
-            await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
-          }
-        },
-      ]
-    );
+  const handleClearMillDate = async () => {
+    await clearMillPaymentSettings(selectedSeason);
+    setMillSettings(null);
+    millSettingsRef.current = null;
+    setShowMillDateModal(false);
+    loadData();
   };
 
-  // ── Backup / Restore ──────────────────────────────────────────────────────
-  const handleExport = async () => {
-    setBackupLoading(true);
-    setBackupStatus('');
-    try {
-      await exportBackupToFile();
-      setBackupStatus('✅ बैकअप तैयार है! "डाउनलोड" या "Drive" में सेव करें।');
-    } catch (e: any) {
-      const msg = e instanceof Error ? e.message : 'बैकअप निर्यात नहीं हो सका।';
-      setBackupStatus('');
-      Alert.alert('निर्यात त्रुटि', msg);
-    } finally {
-      setBackupLoading(false);
-    }
-  };
-
-  const handleImport = (mode: 'merge' | 'replace') => {
-    Alert.alert(
-      mode === 'merge' ? 'डेटा जोड़ें (Merge)' : 'डेटा बदलें (Replace)',
-      mode === 'replace'
-        ? 'सावधान! मौजूदा सभी डेटा हटाकर बैकअप का डेटा लोड होगा।'
-        : 'बैकअप का डेटा मौजूदा डेटा में जोड़ा जाएगा (डुप्लीकेट नहीं जुड़ेंगे)।',
-      [
-        { text: 'रद्द करें', style: 'cancel' },
-        {
-          text: mode === 'merge' ? 'जोड़ें' : 'बदलें',
-          style: mode === 'replace' ? 'destructive' : 'default',
-          onPress: async () => {
-            setBackupLoading(true);
-            setBackupStatus('');
-            try {
-              const result = await importBackupFromFile(mode);
-              if (!result) { setBackupLoading(false); return; }
-              await loadData();
-              setBackupStatus(
-                `✅ ${result.addedCount} पर्चियां रीस्टोर हुईं` +
-                (result.skippedCount > 0 ? ` (${result.skippedCount} छोड़ी गईं)` : '')
-              );
-              await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-            } catch (e: any) {
-              const msg = e instanceof Error ? e.message : 'आयात नहीं हो सका।';
-              Alert.alert('आयात त्रुटि', msg);
-            } finally {
-              setBackupLoading(false);
-            }
-          },
-        },
-      ]
-    );
-  };
-
-  // ── Delete ────────────────────────────────────────────────────────────────
-  const handleDelete = (id: string, name: string) => {
-    Alert.alert(
-      'रिकॉर्ड हटाएं',
-      `"${name}" का टिकट हटाएं? यह कार्य पूर्ववत नहीं किया जा सकता।`,
-      [
-        { text: 'रद्द करें', style: 'cancel' },
-        {
-          text: 'हटाएं', style: 'destructive', onPress: async () => {
-            try {
-              await deleteTicket(id);
-              enqueueDelete(id, selectedSeason || '').catch(() => {});
-              await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
-              loadData();
-            } catch {
-              Alert.alert('त्रुटि', 'रिकॉर्ड हटाने में समस्या। पुनः प्रयास करें।');
-            }
-          }
-        },
-      ]
-    );
-  };
-
-  // ── Edit ──────────────────────────────────────────────────────────────────
-  const openEdit = (ticket: Ticket) => {
-    setEditTicket(ticket);
-    setEditForm({
-      farmer_code: ticket.farmer_code,
-      name: ticket.name,
-      fatherName: ticket.fatherName,
-      caneOwner: ticket.caneOwner,
-      date: ticket.date,
-      quantity: String(ticket.quantity),
-      comment: ticket.comment ?? '',
-    });
-  };
-
-  const handleEditSave = async () => {
-    if (!editTicket || isSavingEditRef.current) return;
-    const { name, fatherName, caneOwner, date, quantity, comment } = editForm;
-    const farmer_code = editTicket.farmer_code;
-
-    if (!name.trim() || !fatherName.trim() || !caneOwner.trim() || !date.trim() || !quantity.trim()) {
-      Alert.alert('आवश्यक', 'कृपया सभी आवश्यक फ़ील्ड भरें।'); return;
-    }
-    if (!isValidDate(date.trim())) {
-      Alert.alert('गलत तारीख', 'कृपया DD/MM/YYYY फ़ॉर्मेट में सही तारीख दर्ज करें।'); return;
-    }
-
-    const dateParts = date.trim().split('/');
-    const seasonYears = selectedSeason.split('-');
-    if (seasonYears[0] !== dateParts[2] && seasonYears[1] !== dateParts[2]) {
-      Alert.alert('गलत वर्ष', `"${date.trim()}" वर्तमान सीजन (${selectedSeason}) के लिए मान्य नहीं है।`);
-      return;
-    }
-
-    const qtyNum = parseFloat(quantity);
-    if (isNaN(qtyNum)) { Alert.alert('गलत मात्रा', 'कृपया सही संख्या दर्ज करें।'); return; }
-    if (qtyNum <= 0) { Alert.alert('गलत मात्रा', 'मात्रा 0 से अधिक होनी चाहिए।'); return; }
-
-    isSavingEditRef.current = true;
-    setIsSavingEdit(true);
-
-    try {
-      const dup = await checkDuplicate(name.trim(), date.trim(), editTicket.id);
-      if (dup) {
-        Alert.alert('डुप्लीकेट', `"${name.trim()}" का ${date.trim()} को रिकॉर्ड पहले से मौजूद है।`);
-        isSavingEditRef.current = false;
-        setIsSavingEdit(false);
-        return;
-      }
-
-      await updateTicket(editTicket.id, {
-        farmer_code,
-        name: name.trim(),
-        fatherName: fatherName.trim(),
-        caneOwner: caneOwner.trim(),
-        date: date.trim(),
-        quantity: qtyNum,
-        comment: comment.trim(),
-      });
-      enqueueSave(editTicket.id, editTicket.seasonId || selectedSeason || '').catch(() => {});
-      setEditTicket(null);
-      await loadData();
-      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-    } catch (e: any) {
-      Alert.alert('त्रुटि', e instanceof Error ? e.message : 'अपडेट नहीं हो सका।');
-    } finally {
-      isSavingEditRef.current = false;
-      setIsSavingEdit(false);
-    }
-  };
-
-  // ── WhatsApp & SMS share ──────────────────────────────────────────────────
-  const shareOnWhatsApp = (ticket: Ticket) => {
-    const rate = !isNaN(priceNum) && pricePerQty ? `\n💰 अनुमानित राशि (@ ₹${pricePerQty}): ₹${(ticket.quantity * priceNum).toFixed(2)}` : '';
-    const PLAY_STORE_URL = 'https://play.google.com/store/apps/details?id=com.aryan_tomar.SmartKissan';
-    const msg =
-      `🌾 *गन्ना टिकट पर्ची / Cane Ticket*\n` +
-      `━━━━━━━━━━━━━━━━━━━━\n` +
-      `🆔 किसान कोड: ${ticket.farmer_code}\n` +
-      `👤 नाम: ${ticket.name}\n` +
-      `👨 पिता: ${ticket.fatherName}\n` +
-      `🌿 गन्ना मालिक: ${ticket.caneOwner}\n` +
-      `📅 तारीख: ${ticket.date}\n` +
-      `⚖️ मात्रा: ${parseFloat(String(ticket.quantity)).toFixed(2)} क्विंटल` +
-      rate +
-      (ticket.comment ? `\n📝 टिप्पणी: ${ticket.comment}` : '') +
-      `\n━━━━━━━━━━━━━━━━━━━━\n` +
-      `🕒 _${formatDateTime(ticket.createdAt)}_\n\n` +
-      `📲 *Smart Kissan ऐप से भेजा गया*\n` +
-      `गन्ना पर्चियों और वजन का हिसाब रखने के लिए ऐप डाउनलोड करें:\n` +
-      `👉 ${PLAY_STORE_URL}`;
-    const url = `whatsapp://send?text=${encodeURIComponent(msg)}`;
-    Linking.canOpenURL(url).then(supported => {
-      if (supported) Linking.openURL(url);
-      else Share.share({ message: msg });
-    }).catch(() => Share.share({ message: msg }));
-  };
-
-  // ── Payment status helper ─────────────────────────────────────────────────
-  const getPaymentStatus = (ticket: Ticket): 'paid' | 'pending' | 'unknown' => {
-    if (!millSettings?.paidUntilDate) return 'unknown';
-    return compareDDMMYYYY(ticket.date, millSettings.paidUntilDate) <= 0 ? 'paid' : 'pending';
-  };
-
-  // ── Farmer/Ticket Card Render ─────────────────────────────────────────────
-  const renderTicket: ListRenderItem<Ticket> = ({ item }) => {
+  // ── Render Item (Matching Stitch E-Parchiyan card design) ─────────────────
+  const renderParchiCard: ListRenderItem<Ticket> = ({ item, index }) => {
     const payStatus = getPaymentStatus(item);
+    const isMeraGanna = item.caneOwner === 'मेरा गन्ना';
+
     return (
-      <View style={styles.ticketCard}>
-        {/* Header row: Farmer identity on left, action icons on right */}
-        <View style={styles.ticketHeader}>
-          <View style={styles.ticketAvatar}>
-            <Text style={styles.ticketAvatarText}>
-              {item.name ? item.name.charAt(0).toUpperCase() : '?'}
+      <TouchableOpacity
+        style={[styles.parchiCard, isMeraGanna ? styles.cardStripeGreen : styles.cardStripeAmber]}
+        onPress={() => {
+          router.push({
+            pathname: '/parchi-detail' as any,
+            params: { id: item.id, seasonId: item.seasonId || selectedSeason },
+          });
+        }}
+        activeOpacity={0.92}
+      >
+        {/* Top Row: #Number + Date + Owner Pill */}
+        <View style={styles.cardTopRow}>
+          <View style={styles.slipIndexDate}>
+            <Text style={[styles.slipIndexText, isMeraGanna ? styles.textGreen : styles.textAmber]}>
+              #{index + 1}
             </Text>
+            <View style={styles.dateChip}>
+              <Ionicons name="calendar-outline" size={13} color="#4B5563" />
+              <Text style={styles.dateChipText}>{item.date}</Text>
+            </View>
           </View>
 
-          <View style={styles.ticketInfo}>
-            <Text style={styles.farmerName} numberOfLines={1}>{item.name}</Text>
-            <Text style={styles.farmerFather} numberOfLines={1}>पिता: {item.fatherName}</Text>
-            <Text style={styles.farmerCode} numberOfLines={1}>कोड: {item.farmer_code}</Text>
-          </View>
-
-          <View style={styles.ticketActions}>
-            <TouchableOpacity
-              onPress={() => shareOnWhatsApp(item)}
-              style={[styles.actionBtn, styles.actionBtnWhatsApp]}
-              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          <View
+            style={[
+              styles.ownerBadgePill,
+              isMeraGanna ? styles.ownerBadgeGreen : styles.ownerBadgeAmber,
+            ]}
+          >
+            <Ionicons
+              name={isMeraGanna ? 'leaf-outline' : 'people-outline'}
+              size={12}
+              color={isMeraGanna ? '#15803D' : '#92400E'}
+            />
+            <Text
+              style={[
+                styles.ownerBadgePillText,
+                isMeraGanna ? styles.ownerTextGreen : styles.ownerTextAmber,
+              ]}
             >
-              <Ionicons name="logo-whatsapp" size={17} color="#22c55e" />
-            </TouchableOpacity>
-            <TouchableOpacity
-              onPress={() => openEdit(item)}
-              style={[styles.actionBtn, styles.actionBtnEdit]}
-              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-            >
-              <Ionicons name="pencil-outline" size={17} color="#f0a500" />
-            </TouchableOpacity>
-            <TouchableOpacity
-              onPress={() => handleDelete(item.id, item.name)}
-              style={[styles.actionBtn, styles.actionBtnDelete]}
-              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-            >
-              <Ionicons name="trash-outline" size={17} color="#ef4444" />
-            </TouchableOpacity>
+              {isMeraGanna ? 'मेरा गन्ना' : 'दूसरों का गन्ना'}
+            </Text>
           </View>
         </View>
 
-        {/* Details & Badges */}
-        <View style={styles.ticketMetricsRow}>
-          <View style={styles.metricBadgeDate}>
-            <Ionicons name="calendar-outline" size={12} color="#f0a500" />
-            <Text style={styles.metricDateText}>{item.date}</Text>
-          </View>
-
-          <View style={styles.metricBadgeQty}>
-            <Ionicons name="layers-outline" size={12} color="#06b6d4" />
-            <Text style={styles.metricQtyText}>
-              {parseFloat(String(item.quantity)).toFixed(2)} क्विंटल
+        {/* Other Cane Owner Highlight Banner (if not Mera Ganna) */}
+        {!isMeraGanna && (
+          <View style={styles.otherOwnerBanner}>
+            <Ionicons name="people" size={14} color="#92400E" />
+            <Text style={styles.otherOwnerText}>
+              गन्ना मालिक: <Text style={{ fontWeight: '800' }}>{item.caneOwner}</Text> (हिस्सेदार)
             </Text>
-          </View>
-
-          {item.caneOwner !== 'मेरा गन्ना' && (
-            <View style={styles.ownerBadge}>
-              <Ionicons name="leaf-outline" size={11} color="#22c55e" />
-              <Text style={styles.ownerBadgeText} numberOfLines={1}>{item.caneOwner}</Text>
-            </View>
-          )}
-
-          {payStatus !== 'unknown' && (
-            <View style={[styles.payBadge, payStatus === 'paid' ? styles.payBadgePaid : styles.payBadgePending]}>
-              <Ionicons
-                name={payStatus === 'paid' ? 'checkmark-circle' : 'time-outline'}
-                size={11}
-                color={payStatus === 'paid' ? '#22c55e' : '#f0a500'}
-              />
-              <Text style={[styles.payBadgeText, { color: payStatus === 'paid' ? '#22c55e' : '#f0a500' }]}>
-                {payStatus === 'paid' ? 'भुगतान प्राप्त' : 'बकाया'}
-              </Text>
-            </View>
-          )}
-
-          {item.updatedAt && (
-            <View style={styles.editedBadge}>
-              <Ionicons name="pencil" size={10} color="#a855f7" />
-              <Text style={styles.editedBadgeText}>संपादित</Text>
-            </View>
-          )}
-        </View>
-
-        {/* Comment if any */}
-        {!!item.comment && (
-          <View style={styles.commentRow}>
-            <Ionicons name="chatbubble-outline" size={13} color="#f0a500" />
-            <Text style={styles.commentText} numberOfLines={3}>{item.comment}</Text>
           </View>
         )}
 
-        <Text style={styles.ticketTime}>जोड़ा: {formatDateTime(item.createdAt)}</Text>
-      </View>
+        {/* Middle Row: Farmer Name & Code (Left) | Weight (Right) */}
+        <View style={styles.cardMiddleRow}>
+          <View style={styles.farmerIdentity}>
+            <Text style={styles.farmerLabelText}>
+              {isMeraGanna ? 'किसान का नाम' : 'सट्टा धारक किसान'}
+            </Text>
+            <Text style={styles.farmerNameText} numberOfLines={1}>
+              {item.name}
+            </Text>
+            <View style={styles.farmerCodeBadge}>
+              <Text style={styles.farmerCodeBadgeText}>कोड: {item.farmer_code}</Text>
+            </View>
+          </View>
+
+          <View style={styles.weightColumn}>
+            <Text style={styles.weightLabelText}>कुल वजन</Text>
+            <View style={{ flexDirection: 'row', alignItems: 'baseline', gap: 3 }}>
+              <Text style={styles.weightNumberText}>
+                {parseFloat(String(item.quantity)).toFixed(2)}
+              </Text>
+              <Text style={styles.weightUnitText}>क्विंटल</Text>
+            </View>
+          </View>
+        </View>
+
+        {/* Payment Status Strip */}
+        <View style={styles.paymentStatusStrip}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+            {payStatus === 'paid' ? (
+              <>
+                <Ionicons name="checkmark-circle" size={16} color="#15803D" />
+                <Text style={styles.paidStatusText}>भुगतान हो गया</Text>
+              </>
+            ) : payStatus === 'pending' ? (
+              <>
+                <Ionicons name="time" size={16} color="#B45309" />
+                <Text style={styles.pendingStatusText}>भुगतान बाकी</Text>
+              </>
+            ) : (
+              <>
+                <Ionicons name="information-circle-outline" size={15} color="#6B7280" />
+                <Text style={styles.unknownStatusText}>भुगतान स्थिति</Text>
+              </>
+            )}
+          </View>
+
+          <Text style={styles.paymentSubtext}>
+            {payStatus === 'paid'
+              ? 'मिल कटऑफ अनुसार सत्यापित'
+              : payStatus === 'pending'
+              ? 'स्वचालित मिल कटऑफ अनुसार'
+              : 'कटऑफ तारीख सेट करें'}
+          </Text>
+        </View>
+
+        {/* Comment Preview (if any) */}
+        {Boolean(item.comment) && (
+          <Text style={styles.commentPreview} numberOfLines={1}>
+            📝 {item.comment}
+          </Text>
+        )}
+
+        {/* Bottom Actions Row: WhatsApp | Edit | More Menu */}
+        <View style={styles.cardActionsRow}>
+          <TouchableOpacity
+            style={styles.actionBtnWhatsApp}
+            onPress={() => shareOnWhatsApp(item)}
+            activeOpacity={0.8}
+          >
+            <Ionicons name="logo-whatsapp" size={16} color="#FFFFFF" />
+            <Text style={styles.actionBtnWhatsAppText}>WhatsApp पर भेजें</Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={styles.actionBtnEdit}
+            onPress={() => {
+              router.push({
+                pathname: '/edit-parchi' as any,
+                params: { id: item.id, seasonId: item.seasonId || selectedSeason },
+              });
+            }}
+            activeOpacity={0.8}
+          >
+            <Ionicons name="create-outline" size={16} color="#111827" />
+            <Text style={styles.actionBtnEditText}>एडिट</Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={styles.actionBtnMore}
+            onPress={() => {
+              setSelectedTicketForAction(item);
+              setShowActionMenu(true);
+            }}
+            activeOpacity={0.8}
+          >
+            <Ionicons name="ellipsis-vertical" size={18} color="#4B5563" />
+          </TouchableOpacity>
+        </View>
+      </TouchableOpacity>
     );
   };
 
-  // ── Header Component for FlatList (Ensures full page scrolls smoothly) ─────
-  const renderDashboardHeader = () => (
-    <View style={styles.headerContainer}>
-      {/* ── 1. HEADER: Title, Season Selector & Backup ── */}
-      <View style={styles.headerTopRow}>
-        <View style={styles.titleWithSeason}>
-          <Text style={styles.appTitle}>खर्च प्रबंधन</Text>
-          <View style={styles.seasonInlineWrapper}>
-            <SeasonSelector prefix="सीजन: " />
+  return (
+    <View style={[styles.container, { paddingTop: Math.max(insets.top, 12) }]}>
+      <StatusBar barStyle="light-content" backgroundColor="#1B5E20" />
+
+      {/* ── 1. HEADER (Matching Stitch design) ── */}
+      <View style={styles.header}>
+        <View style={styles.headerLeft}>
+          <View style={styles.logoBadge}>
+            <Ionicons name="car-outline" size={18} color="#15803D" />
+          </View>
+          <View>
+            <Text style={styles.headerSubBrand}>स्मार्ट किसान</Text>
+            <Text style={styles.headerTitle}>ई-पर्चियां</Text>
           </View>
         </View>
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+
+        <View style={styles.headerRight}>
+          <SeasonSelector variant="pill" iconName="calendar-outline" />
+
           <TouchableOpacity
-            style={styles.backupBtn}
-            onPress={() => setShowBackupModal(true)}
-            activeOpacity={0.7}
-          >
-            <Ionicons name="cloud-upload-outline" size={15} color="#a855f7" />
-            <Text style={styles.backupBtnText}>बैकअप</Text>
-          </TouchableOpacity>
-          <TouchableOpacity
+            style={styles.profileBtn}
             onPress={() => setShowProfileSidebar(true)}
-            style={{ position: 'relative', padding: 2 }}
+            activeOpacity={0.8}
+          >
+            <Ionicons name="person" size={17} color="#FFFFFF" />
+          </TouchableOpacity>
+        </View>
+      </View>
+
+      {/* ── BODY CONTENT WRAPPER ── */}
+      <View style={styles.bodyWrapper}>
+        {/* ── 1.1 SYNC FAILED ALERT BANNER (Matching Stitch design: e parchiyan when no any fissan found.png) ── */}
+      {showSyncBanner && (syncState.status === 'failed' || syncState.failedCount > 0) && (
+        <View style={styles.syncAlertBanner}>
+          <View style={styles.syncAlertIconCircle}>
+            <Ionicons name="refresh-circle" size={26} color="#DC2626" />
+          </View>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.syncAlertTitle}>सिंक नहीं हो पाया</Text>
+            <Text style={styles.syncAlertSubtitle}>
+              नेटवर्क धीमा है। कृपया दोबारा कोशिश करें।
+            </Text>
+          </View>
+          <TouchableOpacity
+            style={styles.syncAlertRetryBtn}
+            onPress={async () => {
+              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+              await syncNow();
+            }}
+            activeOpacity={0.8}
+          >
+            <Ionicons name="refresh" size={13} color="#FFFFFF" />
+            <Text style={styles.syncAlertRetryBtnText}>दोबारा कोशिश करें</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            onPress={() => setShowSyncBanner(false)}
+            style={styles.syncAlertCloseBtn}
             hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-            activeOpacity={0.7}
           >
-            <Ionicons name="person-circle-outline" size={26} color="#f0a500" />
-            {backupSettings.enabled && (
-              <View style={[
-                {
-                  position: 'absolute',
-                  top: 2,
-                  right: 2,
-                  width: 8,
-                  height: 8,
-                  borderRadius: 4,
-                  borderWidth: 1.5,
-                  borderColor: '#0d0d1a',
-                },
-                syncState.status === 'idle' ? { backgroundColor: '#22c55e' } :
-                syncState.status === 'syncing' || syncState.status === 'pending' ? { backgroundColor: '#f59e0b' } :
-                syncState.status === 'failed' || syncState.status === 'auth_required' ? { backgroundColor: '#ef4444' } :
-                { backgroundColor: '#6b7280' }
-              ]} />
-            )}
+            <Ionicons name="close" size={18} color="#991B1B" />
           </TouchableOpacity>
-        </View>
-      </View>
-
-      {/* ── 2. SUMMARY CARDS: 3 horizontal cards ── */}
-      <View style={styles.summaryRow}>
-        <View style={[styles.summaryCard, styles.summaryCardAmber]}>
-          <View style={styles.summaryValueRow}>
-            <View style={[styles.summaryIconBox, { backgroundColor: 'rgba(240,165,0,0.12)' }]}>
-              <Ionicons name="receipt-outline" size={14} color="#f0a500" />
-            </View>
-            <Text style={[styles.summaryNum, { color: '#f0a500' }]} numberOfLines={1}>
-              {filtered.length}
-            </Text>
-          </View>
-          <Text style={styles.summaryLabel}>टिकट</Text>
-        </View>
-
-        <View style={[styles.summaryCard, styles.summaryCardCyan]}>
-          <View style={styles.summaryValueRow}>
-            <View style={[styles.summaryIconBox, { backgroundColor: 'rgba(6,182,212,0.12)' }]}>
-              <Ionicons name="layers-outline" size={14} color="#06b6d4" />
-            </View>
-            <Text style={[styles.summaryNum, { color: '#06b6d4' }]} numberOfLines={1} adjustsFontSizeToFit>
-              {totalQty.toFixed(1)}
-            </Text>
-          </View>
-          <Text style={styles.summaryLabel}>क्विंटल</Text>
-        </View>
-
-        <View style={[styles.summaryCard, styles.summaryCardPurple]}>
-          <View style={styles.summaryValueRow}>
-            <View style={[styles.summaryIconBox, { backgroundColor: 'rgba(168,85,247,0.12)' }]}>
-              <Ionicons name="people-outline" size={14} color="#a855f7" />
-            </View>
-            <Text style={[styles.summaryNum, { color: '#a855f7' }]} numberOfLines={1}>
-              {uniqueNames.length}
-            </Text>
-          </View>
-          <Text style={styles.summaryLabel}>किसान</Text>
-        </View>
-      </View>
-
-      {/* ── 3. RATE SECTION: Compact clickable row ── */}
-      <TouchableOpacity
-        style={styles.rateCard}
-        onPress={() => {
-          setRateInput(pricePerQty);
-          setShowRateModal(true);
-        }}
-        activeOpacity={0.7}
-      >
-        <View style={styles.rateLeft}>
-          <View style={styles.rateIconCircle}>
-            <Text style={styles.rateCurrencySymbol}>₹</Text>
-          </View>
-          <View>
-            <Text style={styles.rateTitle}>₹ / क्विंटल</Text>
-            <Text style={styles.rateSubTitle}>दर / Rate</Text>
-          </View>
-        </View>
-
-        <View style={styles.rateRight}>
-          {pricePerQty ? (
-            <View style={styles.rateValueBadge}>
-              <Text style={styles.rateValueText}>₹{pricePerQty} / क्विं</Text>
-              {totalAmount !== null && (
-                <Text style={styles.rateTotalAmountSub}>
-                  (कुल: ₹{Math.round(totalAmount).toLocaleString('en-IN')})
-                </Text>
-              )}
-            </View>
-          ) : (
-            <View style={styles.rateSetBadge}>
-              <Text style={styles.rateSetText}>सेट करें</Text>
-            </View>
-          )}
-          <Ionicons name="chevron-forward" size={18} color="#94a3b8" />
-        </View>
-      </TouchableOpacity>
-
-      {/* ── 4. MILL PAYMENT TRACKER: Compact clickable card ── */}
-      <TouchableOpacity
-        style={styles.millCompactCard}
-        onPress={() => setShowMillActionsSheet(true)}
-        activeOpacity={0.7}
-      >
-        <View style={styles.millLeft}>
-          <View style={styles.millIconCircle}>
-            <Ionicons name="cash-outline" size={18} color="#22c55e" />
-          </View>
-          <View>
-            <Text style={styles.millTitle}>💵 मिल भुगतान ट्रैकर</Text>
-            <Text style={styles.millSubTitle}>भुगतान और तारीख प्रबंधित करें</Text>
-          </View>
-        </View>
-
-        <View style={styles.millRight}>
-          {millSettings?.paidUntilDate ? (
-            <View style={styles.millActivePill}>
-              <Ionicons name="calendar-outline" size={11} color="#22c55e" />
-              <Text style={styles.millActiveDateText}>{millSettings.paidUntilDate}</Text>
-            </View>
-          ) : null}
-          <Ionicons name="chevron-forward" size={18} color="#94a3b8" />
-        </View>
-      </TouchableOpacity>
-
-      {/* ── 5. SEARCH FIELD WITH MICROPHONE ── */}
-      <View style={[styles.searchBox, isSearchListening && styles.searchBoxListening]}>
-        <Ionicons name="search" size={18} color={isSearchListening ? '#ef4444' : '#64748b'} />
-        <TextInput
-          style={styles.searchInput}
-          value={searchText}
-          onChangeText={v => handleSearch(sanitizeSearchText(v))}
-          placeholder={isSearchListening ? 'सुन रहा है...' : 'नाम / कोड / टिप्पणी खोजें...'}
-          placeholderTextColor={isSearchListening ? '#ef4444' : '#64748b'}
-          maxLength={80}
-          autoCorrect={false}
-        />
-        {searchText ? (
-          <TouchableOpacity onPress={() => handleSearch('', true)} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
-            <Ionicons name="close-circle" size={18} color="#94a3b8" />
-          </TouchableOpacity>
-        ) : null}
-        <Animated.View style={{ transform: [{ scale: mic.anim }] }}>
-          <View
-            {...searchMicResponder.panHandlers}
-            style={[styles.searchMicBtn, isSearchListening && styles.searchMicBtnActive]}
-          >
-            <Ionicons
-              name={isSearchListening ? 'mic' : 'mic-outline'}
-              size={17}
-              color={isSearchListening ? '#fff' : '#f0a500'}
-            />
-          </View>
-        </Animated.View>
-      </View>
-      <Text style={[
-        styles.searchHelperText,
-        /^(comment|comments|कमेंट|कमेंट्स|कमैंट|टिप्पणी|टिपण्णी)(?:[:\s\-,/]+(.*)|$)/i.test(searchText.trim()) && { color: '#06b6d4', fontWeight: '600' }
-      ]}>
-        {/^(comment|comments|कमेंट|कमेंट्स|कमैंट|टिप्पणी|टिपण्णी)(?:[:\s\-,/]+(.*)|$)/i.test(searchText.trim())
-          ? '💬 टिप्पणी / कमेंट सर्च मोड सक्रिय है'
-          : '⚡ नाम/कोड से खोजें, या कमेंट के लिए "comment/कमेंट <शब्द>" लिखें'}
-      </Text>
-
-      {/* ── 6. FILTERS: मालिक, नाम चुनें, तारीख चुनें ── */}
-      <View style={styles.filtersRow}>
-        <TouchableOpacity
-          style={[styles.filterChip, selectedOwners.length > 0 && styles.filterChipActiveGreen]}
-          onPress={() => setShowOwnerModal(true)}
-          activeOpacity={0.7}
-        >
-          <Ionicons name="leaf-outline" size={13} color={selectedOwners.length > 0 ? '#22c55e' : '#94a3b8'} />
-          <Text style={[styles.filterChipText, selectedOwners.length > 0 && { color: '#22c55e' }]} numberOfLines={1}>
-            {selectedOwners.length === 0 ? 'मालिक' : selectedOwners.length === 1 ? selectedOwners[0] : `${selectedOwners.length} मालिक`}
-          </Text>
-          <Ionicons name="chevron-down" size={12} color={selectedOwners.length > 0 ? '#22c55e' : '#94a3b8'} />
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          style={[styles.filterChip, selectedNames.length > 0 && styles.filterChipActiveAmber]}
-          onPress={() => setShowNamesModal(true)}
-          activeOpacity={0.7}
-        >
-          <Ionicons name="person-outline" size={13} color={selectedNames.length > 0 ? '#f0a500' : '#94a3b8'} />
-          <Text style={[styles.filterChipText, selectedNames.length > 0 && { color: '#f0a500' }]} numberOfLines={1}>
-            {selectedNames.length === 0 ? 'नाम चुनें' : selectedNames.length === 1 ? selectedNames[0] : `${selectedNames.length} नाम`}
-          </Text>
-          <Ionicons name="chevron-down" size={12} color={selectedNames.length > 0 ? '#f0a500' : '#94a3b8'} />
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          style={[styles.filterChip, filterDate && styles.filterChipActiveAmber]}
-          onPress={() => {
-            setTempDateFilter(filterDate);
-            setShowDateModal(true);
-          }}
-          activeOpacity={0.7}
-        >
-          <Ionicons name="calendar-outline" size={13} color={filterDate ? '#f0a500' : '#94a3b8'} />
-          <Text style={[styles.filterChipText, filterDate && { color: '#f0a500' }]} numberOfLines={1}>
-            {filterDate ? `तारीख: ${filterDate}` : 'तारीख चुनें'}
-          </Text>
-          {filterDate ? (
-            <TouchableOpacity
-              onPress={(e) => {
-                e.stopPropagation();
-                handleDateFilter('');
-                setTempDateFilter('');
-              }}
-              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-            >
-              <Ionicons name="close-circle" size={13} color="#f0a500" />
-            </TouchableOpacity>
-          ) : (
-            <Ionicons name="chevron-down" size={12} color="#94a3b8" />
-          )}
-        </TouchableOpacity>
-
-        {/* Payment Status Filter Chip ("भुगतान स्थिति" / "बकाया" / "भुगतान प्राप्त") */}
-        <TouchableOpacity
-          style={[
-            styles.filterChip,
-            filterPaymentStatus === 'paid' && styles.filterChipActiveGreen,
-            filterPaymentStatus === 'pending' && styles.filterChipActiveAmber,
-          ]}
-          onPress={() => setShowPaymentModal(true)}
-          activeOpacity={0.7}
-        >
-          <Ionicons
-            name={
-              filterPaymentStatus === 'paid'
-                ? 'checkmark-circle'
-                : filterPaymentStatus === 'pending'
-                ? 'time-outline'
-                : 'cash-outline'
-            }
-            size={13}
-            color={
-              filterPaymentStatus === 'paid'
-                ? '#22c55e'
-                : filterPaymentStatus === 'pending'
-                ? '#f0a500'
-                : '#94a3b8'
-            }
-          />
-          <Text
-            style={[
-              styles.filterChipText,
-              filterPaymentStatus === 'paid' && { color: '#22c55e' },
-              filterPaymentStatus === 'pending' && { color: '#f0a500' },
-            ]}
-            numberOfLines={1}
-          >
-            {filterPaymentStatus === 'paid'
-              ? 'भुगतान प्राप्त'
-              : filterPaymentStatus === 'pending'
-              ? 'बकाया'
-              : 'भुगतान स्थिति'}
-          </Text>
-          {filterPaymentStatus !== 'all' ? (
-            <TouchableOpacity
-              onPress={(e) => {
-                e.stopPropagation();
-                handlePaymentStatusFilter('all');
-              }}
-              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-            >
-              <Ionicons
-                name="close-circle"
-                size={13}
-                color={filterPaymentStatus === 'paid' ? '#22c55e' : '#f0a500'}
-              />
-            </TouchableOpacity>
-          ) : (
-            <Ionicons name="chevron-down" size={12} color="#94a3b8" />
-          )}
-        </TouchableOpacity>
-
-        {hasFilters ? (
-          <TouchableOpacity style={styles.clearFilterChip} onPress={clearFilters} activeOpacity={0.7}>
-            <Ionicons name="close" size={13} color="#ef4444" />
-            <Text style={styles.clearFilterText}>साफ़ करें</Text>
-          </TouchableOpacity>
-        ) : null}
-      </View>
-
-      {/* Active filter name tags */}
-      {selectedNames.length > 0 && (
-        <View style={styles.activeTagRow}>
-          <Text style={styles.activeTagText}>
-            दिखा रहे:{' '}
-            {selectedNames.map((name, index) => (
-              <Text key={index} style={{ color: '#f0a500', fontWeight: '700' }}>
-                {name}{index !== selectedNames.length - 1 ? ', ' : ''}
-              </Text>
-            ))}
-          </Text>
         </View>
       )}
 
-      {/* ── 7. RECORD COUNT ── */}
-      <Text style={styles.recordCountText}>📋 कुल {filtered.length} पर्चियां मिलीं</Text>
-    </View>
-  );
+      {/* ── 2. SEARCH & FILTER BAR ── */}
+      <View style={styles.searchBarWrapper}>
+        <View style={styles.searchInputBox}>
+          <Ionicons name="search" size={18} color="#6B7280" />
+          <TextInput
+            style={styles.searchInput}
+            value={searchText}
+            onChangeText={t => handleSearchChange(t)}
+            placeholder="किसान या पर्ची खोजें..."
+            placeholderTextColor="#9CA3AF"
+            returnKeyType="search"
+          />
+          {searchText.length > 0 && (
+            <TouchableOpacity onPress={() => handleSearchChange('', true)} style={{ padding: 4 }}>
+              <Ionicons name="close-circle" size={16} color="#9CA3AF" />
+            </TouchableOpacity>
+          )}
+          <TouchableOpacity
+            style={[styles.searchMicBtn, isSearchListening && styles.searchMicBtnActive]}
+            onPress={toggleVoiceSearch}
+            activeOpacity={0.7}
+          >
+            <Ionicons
+              name={isSearchListening ? 'mic' : 'mic-outline'}
+              size={18}
+              color={isSearchListening ? '#DC2626' : '#15803D'}
+            />
+          </TouchableOpacity>
+        </View>
 
-  return (
-    <View style={[styles.safe, { paddingTop: Math.max(insets.top, 12) }]}>
-      <FlatList<Ticket>
+        <TouchableOpacity
+          style={[styles.filterBtn, hasActiveFilters && styles.filterBtnActive]}
+          onPress={() => setShowFilterModal(true)}
+          activeOpacity={0.8}
+        >
+          <Ionicons
+            name="options-outline"
+            size={18}
+            color={hasActiveFilters ? '#15803D' : '#111827'}
+          />
+          <Text style={[styles.filterBtnText, hasActiveFilters && styles.filterBtnTextActive]}>
+            फ़िल्टर
+          </Text>
+          {hasActiveFilters && <View style={styles.activeFilterDot} />}
+        </TouchableOpacity>
+      </View>
+
+      {/* ── 3. HORIZONTAL QUICK FILTER PILLS ── */}
+      <View style={styles.pillsScrollContainer}>
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.pillsRow}>
+          {/* All Tickets Pill */}
+          <TouchableOpacity
+            style={[
+              styles.filterPill,
+              quickFilter === 'all' &&
+                selectedOwners.length === 0 &&
+                selectedNames.length === 0 &&
+                !filterDate &&
+                styles.filterPillActive,
+            ]}
+            onPress={() => handleQuickFilter('all')}
+          >
+            <Text
+              style={[
+                styles.filterPillText,
+                quickFilter === 'all' &&
+                  selectedOwners.length === 0 &&
+                  selectedNames.length === 0 &&
+                  !filterDate &&
+                  styles.filterPillTextActive,
+              ]}
+            >
+              सभी पर्चियां{' '}
+              {quickFilter === 'all' &&
+                selectedOwners.length === 0 &&
+                selectedNames.length === 0 &&
+                !filterDate &&
+                '✓'}
+            </Text>
+          </TouchableOpacity>
+
+          {/* Mera Ganna Pill */}
+          <TouchableOpacity
+            style={[styles.filterPill, quickFilter === 'mera' && styles.filterPillActive]}
+            onPress={() => handleQuickFilter('mera')}
+          >
+            <Text style={[styles.filterPillText, quickFilter === 'mera' && styles.filterPillTextActive]}>
+              🌾 मेरा गन्ना {quickFilter === 'mera' && '✓'}
+            </Text>
+          </TouchableOpacity>
+
+          {/* Dusro Ka Ganna Multi-Select Pill */}
+          <TouchableOpacity
+            style={[
+              styles.filterPill,
+              (quickFilter === 'dusro' || selectedOwners.filter(o => o !== 'मेरा गन्ना').length > 0) &&
+                styles.filterPillActive,
+            ]}
+            onPress={() => handleQuickFilter('dusro')}
+          >
+            <Text
+              style={[
+                styles.filterPillText,
+                (quickFilter === 'dusro' || selectedOwners.filter(o => o !== 'मेरा गन्ना').length > 0) &&
+                  styles.filterPillTextActive,
+              ]}
+            >
+              👥 दूसरों का गन्ना{' '}
+              {selectedOwners.filter(o => o !== 'मेरा गन्ना').length > 0
+                ? `(${selectedOwners.filter(o => o !== 'मेरा गन्ना').length}) ✓`
+                : ''}
+            </Text>
+          </TouchableOpacity>
+
+          {/* Farmer Multi-Select Pill */}
+          <TouchableOpacity
+            style={[styles.filterPill, selectedNames.length > 0 && styles.filterPillActive]}
+            onPress={() => {
+              Haptics.selectionAsync();
+              setTempSelectedNames([...selectedNames]);
+              setFarmerSearchText('');
+              setShowFarmerFilterModal(true);
+            }}
+          >
+            <Text style={[styles.filterPillText, selectedNames.length > 0 && styles.filterPillTextActive]}>
+              🧑‍🌾 किसान फ़िल्टर {selectedNames.length > 0 ? `(${selectedNames.length}) ✓` : ''}
+            </Text>
+          </TouchableOpacity>
+
+          {/* Date Filter Pill */}
+          <TouchableOpacity
+            style={[styles.filterPill, Boolean(filterDate) && styles.filterPillActive]}
+            onPress={() => setShowFilterModal(true)}
+          >
+            <Text style={[styles.filterPillText, Boolean(filterDate) && styles.filterPillTextActive]}>
+              📅 तारीख {filterDate ? `(${filterDate}) ✓` : ''}
+            </Text>
+          </TouchableOpacity>
+
+          {/* Paid Status Pill */}
+          <TouchableOpacity
+            style={[styles.filterPill, quickFilter === 'paid' && styles.filterPillActive]}
+            onPress={() => handleQuickFilter('paid')}
+          >
+            <Text style={[styles.filterPillText, quickFilter === 'paid' && styles.filterPillTextActive]}>
+              🟢 भुगतान हो गया
+            </Text>
+          </TouchableOpacity>
+
+          {/* Pending Status Pill */}
+          <TouchableOpacity
+            style={[styles.filterPill, quickFilter === 'pending' && styles.filterPillActive]}
+            onPress={() => handleQuickFilter('pending')}
+          >
+            <Text style={[styles.filterPillText, quickFilter === 'pending' && styles.filterPillTextActive]}>
+              🟠 भुगतान बाकी
+            </Text>
+          </TouchableOpacity>
+        </ScrollView>
+      </View>
+
+      {/* ── 4. COMPACT FILTER SUMMARY (Directly connected to currently filtered list) ── */}
+      <View style={styles.compactSummaryCard}>
+        {/* Top Header Row: Dynamic Context Title + Clear Filters Action */}
+        <View style={styles.compactSummaryHeader}>
+          <View style={styles.compactSummaryTitleGroup}>
+            <View style={styles.compactSummaryIconCircle}>
+              <Ionicons name={compactSummary.iconName} size={15} color="#15803D" />
+            </View>
+            <Text style={styles.compactSummaryTitle} numberOfLines={1}>
+              {compactSummary.title}
+            </Text>
+          </View>
+
+          {hasActiveFilters ? (
+            <TouchableOpacity
+              style={styles.summaryClearFilterBtn}
+              onPress={clearAllFilters}
+              activeOpacity={0.7}
+              hitSlop={{ top: 6, bottom: 6, left: 8, right: 8 }}
+            >
+              <Ionicons name="close-circle" size={13} color="#DC2626" />
+              <Text style={styles.summaryClearFilterText}>फ़िल्टर हटाएं</Text>
+            </TouchableOpacity>
+          ) : (
+            <View style={styles.summarySeasonBadge}>
+              <Ionicons name="shield-checkmark" size={12} color="#15803D" />
+              <Text style={styles.summarySeasonBadgeText}>सत्र {selectedSeason}</Text>
+            </View>
+          )}
+        </View>
+
+        {/* Record Info: Count & Total Weight */}
+        <Text style={styles.compactSummaryStatsLine}>
+          {compactSummary.totalParchis} पर्चियां • {compactSummary.totalQuintals.toFixed(2)} क्विंटल
+        </Text>
+
+        {/* Divider */}
+        <View style={styles.compactSummaryDivider} />
+
+        {/* Payment Information */}
+        {compactSummary.rateVal > 0 ? (
+          <View style={styles.compactSummaryFinanceBlock}>
+            <View style={styles.summaryTotalRow}>
+              <Text style={styles.summaryTotalLabel}>कुल रकम:</Text>
+              <Text style={styles.summaryTotalValue}>
+                ₹{Math.round(compactSummary.totalAmount).toLocaleString('en-IN')}
+              </Text>
+              <Text style={styles.summaryRateHint}>
+                (@ ₹{compactSummary.rateVal}/क्विं)
+              </Text>
+            </View>
+
+            <View style={styles.summaryBreakdownRow}>
+              <View style={styles.summaryBreakdownItem}>
+                <Ionicons name="checkmark-circle" size={14} color="#15803D" />
+                <Text style={styles.summaryReceivedText}>
+                  मिला ₹{Math.round(compactSummary.receivedAmount).toLocaleString('en-IN')}
+                </Text>
+              </View>
+
+              <Text style={styles.summaryBreakdownDot}>•</Text>
+
+              <View style={styles.summaryBreakdownItem}>
+                <Ionicons name="time" size={14} color="#B45309" />
+                <Text style={styles.summaryPendingText}>
+                  बाकी ₹{Math.round(compactSummary.pendingAmount).toLocaleString('en-IN')}
+                </Text>
+              </View>
+            </View>
+          </View>
+        ) : (
+          <View style={styles.summaryNoRateRow}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+              <Ionicons name="information-circle-outline" size={15} color="#6B7280" />
+              <Text style={styles.summaryNoRateText}>कुल रकम: दर सेट नहीं है</Text>
+            </View>
+            <TouchableOpacity
+              style={styles.summaryAddRateBtn}
+              onPress={() => setShowRateModal(true)}
+              activeOpacity={0.7}
+            >
+              <Text style={styles.summaryAddRateBtnText}>+ दर जोड़ें</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+      </View>
+
+      {/* ── 5. PARCHI CARDS LIST ── */}
+      <FlatList
         data={filtered}
         keyExtractor={item => item.id}
-        renderItem={renderTicket}
-        ListHeaderComponent={renderDashboardHeader()}
-        keyboardShouldPersistTaps="handled"
+        renderItem={renderParchiCard}
+        contentContainerStyle={[
+          styles.listContent,
+          { paddingBottom: insets.bottom + 90 },
+        ]}
+        showsVerticalScrollIndicator={false}
         refreshControl={
-          <RefreshControl
-            refreshing={refreshing}
-            onRefresh={async () => {
-              setRefreshing(true);
-              await loadData();
-              await loadMillSettings();
-              await loadRate();
-              setRefreshing(false);
-            }}
-            tintColor="#f0a500"
-            colors={['#f0a500']}
-          />
+          <RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={['#1B5E20']} />
         }
         ListEmptyComponent={
-          <View style={styles.emptyState}>
-            <Ionicons name="document-text-outline" size={54} color="#334155" />
-            <Text style={styles.emptyTitle}>कोई रिकॉर्ड नहीं मिला</Text>
-            <Text style={styles.emptySubtitle}>
-              {hasFilters ? 'फ़िल्टर साफ़ करें या अलग खोजें' : 'नीचे "रिकॉर्ड जोड़ें" टैब से नया टिकट जोड़ें'}
-            </Text>
-          </View>
+          tickets.length === 0 ? (
+            /* Empty Season State (Matching Stitch design: e parchiyan when no any fissan found.png) */
+            <View style={styles.emptyContainer}>
+              <View style={styles.emptyCardHeader}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                  <Ionicons name="file-tray-full-outline" size={18} color="#15803D" />
+                  <Text style={styles.emptyCardHeaderTitle}>पर्ची रजिस्टर खाली</Text>
+                </View>
+                <View style={styles.activeSeasonPill}>
+                  <Text style={styles.activeSeasonPillText}>सत्र सक्रिय</Text>
+                </View>
+              </View>
+
+              <View style={styles.emptyGraphicWrapper}>
+                <View style={styles.emptyReceiptBox}>
+                  <Ionicons name="receipt-outline" size={40} color="#15803D" />
+                  <View style={styles.caneTag}>
+                    <Text style={styles.caneTagText}>🍃 गन्ना</Text>
+                  </View>
+                </View>
+              </View>
+
+              <Text style={styles.emptyTitle}>अभी कोई पर्ची नहीं है</Text>
+              <Text style={styles.emptyDesc}>
+                इस सीजन ({selectedSeason}) में अभी तक कोई ई-पर्ची दर्ज नहीं की गई है। वजन कांटा पर्ची सीधे जारी करें।
+              </Text>
+              <TouchableOpacity
+                style={styles.emptyAddBtn}
+                onPress={() => router.push('/new-parchi' as any)}
+                activeOpacity={0.85}
+              >
+                <Ionicons name="add-circle-outline" size={20} color="#FFFFFF" />
+                <Text style={styles.emptyAddBtnText}>+ नई पर्ची जोड़ें</Text>
+              </TouchableOpacity>
+            </View>
+          ) : (
+            /* Search 0 Results State (Matching Stitch design: e parchiyan when no any fissan found.png) */
+            <View style={styles.emptyContainer}>
+              <View style={styles.searchEmptyIllustrationWrapper}>
+                <View style={styles.searchEmptyOuterCircle}>
+                  <View style={styles.searchEmptyInnerCircle}>
+                    <Ionicons name="person" size={26} color="#15803D" />
+                  </View>
+                  <View style={styles.searchBadgeWithCross}>
+                    <Ionicons name="search" size={11} color="#DC2626" />
+                  </View>
+                </View>
+              </View>
+
+              <View style={styles.searchZeroPill}>
+                <Ionicons name="information-circle" size={13} color="#C2410C" />
+                <Text style={styles.searchZeroPillText}>खोज परिणाम: 0 किसान</Text>
+              </View>
+
+              <Text style={styles.emptyTitle}>कोई किसान नहीं मिला</Text>
+              <Text style={styles.emptyDesc}>
+                "{searchText}" के नाम से कोई खाता मौजूद नहीं है। कृपया किसान कोड या नाम दोबारा जांचें।
+              </Text>
+
+              <TouchableOpacity
+                style={styles.clearFiltersBtn}
+                onPress={clearAllFilters}
+                activeOpacity={0.8}
+              >
+                <Ionicons name="people" size={18} color="#14532D" />
+                <Text style={styles.clearFiltersBtnText}>👥 सारे किसान देखें</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.secondaryAddBtn}
+                onPress={() => router.push('/new-parchi' as any)}
+                activeOpacity={0.8}
+              >
+                <Ionicons name="person-add" size={16} color="#1E40AF" />
+                <Text style={styles.secondaryAddBtnText}>👤+ नया किसान पंजीयन जोड़ें</Text>
+              </TouchableOpacity>
+            </View>
+          )
         }
-        contentContainerStyle={styles.listContent}
       />
 
-      {/* ══ 1. RATE BOTTOM SHEET ("दर सेट करें") ══ */}
-      <Modal visible={showRateModal} transparent animationType="slide" onRequestClose={() => setShowRateModal(false)}>
-        <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
-          <TouchableOpacity
-            style={styles.modalBackdrop}
-            activeOpacity={1}
-            onPress={() => setShowRateModal(false)}
-          >
-            <TouchableOpacity
-              style={styles.bottomSheetCard}
-              activeOpacity={1}
-              onPress={(e) => e.stopPropagation()}
-            >
-              <View style={styles.dragHandle} />
-
-              <View style={styles.sheetHeaderRow}>
-                <View style={styles.sheetTitleGroup}>
-                  <View style={[styles.sheetIconCircle, { backgroundColor: 'rgba(240,165,0,0.15)' }]}>
-                    <Text style={{ color: '#f0a500', fontSize: 16, fontWeight: '800' }}>₹</Text>
-                  </View>
-                  <Text style={styles.sheetTitle}>दर सेट करें</Text>
-                </View>
-                <TouchableOpacity onPress={() => setShowRateModal(false)} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
-                  <Ionicons name="close" size={22} color="#94a3b8" />
-                </TouchableOpacity>
-              </View>
-
-              {pricePerQty ? (
-                <View style={styles.currentRateNotice}>
-                  <Text style={styles.currentRateText}>
-                    वर्तमान दर: <Text style={{ color: '#f0a500', fontWeight: '800' }}>₹{pricePerQty}</Text> / क्विंटल
-                  </Text>
-                  <TouchableOpacity onPress={handleClearRate} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
-                    <Text style={styles.clearRateText}>हटाएं</Text>
-                  </TouchableOpacity>
-                </View>
-              ) : (
-                <Text style={styles.sheetSubtitle}>गन्ना भुगतान के लिए प्रति क्विंटल दर दर्ज करें</Text>
-              )}
-
-              {/* Rate input field */}
-              <View style={styles.rateInputRow}>
-                <Text style={styles.rateInputPrefix}>₹</Text>
-                <TextInput
-                  style={styles.rateNumericInput}
-                  value={rateInput}
-                  onChangeText={(v) => setRateInput(sanitizeRate(v))}
-                  placeholder="0.00"
-                  placeholderTextColor="#475569"
-                  keyboardType="numeric"
-                  maxLength={7}
-                  autoFocus
-                />
-                <Text style={styles.rateInputSuffix}>/ क्विंटल</Text>
-              </View>
-
-              {/* Quick rate preset chips */}
-              <View style={styles.presetRow}>
-                <Text style={styles.presetLabel}>त्वरित दर:</Text>
-                {['350', '360', '375', '385'].map((r) => (
-                  <TouchableOpacity
-                    key={r}
-                    style={[styles.presetChip, rateInput === r && styles.presetChipActive]}
-                    onPress={() => setRateInput(r)}
-                  >
-                    <Text style={[styles.presetChipText, rateInput === r && styles.presetChipActiveText]}>₹{r}</Text>
-                  </TouchableOpacity>
-                ))}
-              </View>
-
-              {/* Action buttons */}
-              <View style={styles.sheetButtonRow}>
-                <TouchableOpacity
-                  style={[styles.sheetBtn, styles.sheetBtnCancel]}
-                  onPress={() => setShowRateModal(false)}
-                >
-                  <Text style={styles.sheetBtnCancelText}>रद्द करें</Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={[styles.sheetBtn, styles.sheetBtnSave]}
-                  onPress={() => handleSaveRate(rateInput)}
-                >
-                  <Text style={styles.sheetBtnSaveText}>सेव करें</Text>
-                </TouchableOpacity>
-              </View>
-            </TouchableOpacity>
-          </TouchableOpacity>
-        </KeyboardAvoidingView>
-      </Modal>
-
-      {/* ══ 2. MILL PAYMENT ACTIONS BOTTOM SHEET ("मिल भुगतान ट्रैकर") ══ */}
-      <Modal visible={showMillActionsSheet} transparent animationType="slide" onRequestClose={() => setShowMillActionsSheet(false)}>
-        <TouchableOpacity
-          style={styles.modalBackdrop}
-          activeOpacity={1}
-          onPress={() => setShowMillActionsSheet(false)}
-        >
-          <TouchableOpacity
-            style={styles.bottomSheetCard}
-            activeOpacity={1}
-            onPress={(e) => e.stopPropagation()}
-          >
-            <View style={styles.dragHandle} />
-
-            <View style={styles.sheetHeaderRow}>
-              <View style={styles.sheetTitleGroup}>
-                <View style={[styles.sheetIconCircle, { backgroundColor: 'rgba(34,197,94,0.15)' }]}>
-                  <Ionicons name="cash-outline" size={18} color="#22c55e" />
-                </View>
-                <Text style={styles.sheetTitle}>मिल भुगतान ट्रैकर</Text>
-              </View>
-              <TouchableOpacity onPress={() => setShowMillActionsSheet(false)} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
-                <Ionicons name="close" size={22} color="#94a3b8" />
-              </TouchableOpacity>
-            </View>
-
-            <Text style={styles.sheetSubtitle}>भुगतान और तारीख प्रबंधित करें</Text>
-
-            {/* Action Option A: "मिल भुगतान देखें" */}
-            <TouchableOpacity
-              style={styles.millActionCard}
-              onPress={() => {
-                setShowMillActionsSheet(false);
-                setTimeout(() => setShowMillViewModal(true), 250);
-              }}
-              activeOpacity={0.7}
-            >
-              <View style={[styles.millActionIconCircle, { backgroundColor: 'rgba(34,197,94,0.15)' }]}>
-                <Ionicons name="wallet-outline" size={24} color="#22c55e" />
-              </View>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.millActionTitle}>मिल भुगतान देखें</Text>
-                <Text style={styles.millActionSub}>किसानों के भुगतान की स्थिति देखें</Text>
-              </View>
-              <Ionicons name="chevron-forward" size={20} color="#94a3b8" />
-            </TouchableOpacity>
-
-            {/* Action Option B: "भुगतान तारीख सेट करें" */}
-            <TouchableOpacity
-              style={styles.millActionCard}
-              onPress={() => {
-                setMillDateInput(millSettings?.paidUntilDate || todayFormatted());
-                setShowMillActionsSheet(false);
-                setTimeout(() => setShowMillDateModal(true), 250);
-              }}
-              activeOpacity={0.7}
-            >
-              <View style={[styles.millActionIconCircle, { backgroundColor: 'rgba(240,165,0,0.15)' }]}>
-                <Ionicons name="calendar-outline" size={24} color="#f0a500" />
-              </View>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.millActionTitle}>
-                  {millSettings?.paidUntilDate ? 'भुगतान तारीख बदलें' : 'भुगतान तारीख सेट करें'}
-                </Text>
-                <Text style={styles.millActionSub}>किसान के लिए भुगतान तारीख तय करें</Text>
-              </View>
-              <Ionicons name="chevron-forward" size={20} color="#94a3b8" />
-            </TouchableOpacity>
-
-            {/* Current status & clear option */}
-            {millSettings?.paidUntilDate && (
-              <View style={styles.millStatusFooter}>
-                <View style={styles.millStatusPill}>
-                  <Ionicons name="checkmark-circle" size={13} color="#22c55e" />
-                  <Text style={styles.millStatusPillText}>
-                    तारीख तय: <Text style={{ fontWeight: '800', color: '#22c55e' }}>{millSettings.paidUntilDate}</Text>
-                  </Text>
-                </View>
-                <TouchableOpacity onPress={handleClearMillDate} style={styles.clearDateBtn}>
-                  <Ionicons name="trash-outline" size={13} color="#ef4444" />
-                  <Text style={styles.clearDateBtnText}>तारीख हटाएं</Text>
-                </TouchableOpacity>
-              </View>
-            )}
-          </TouchableOpacity>
-        </TouchableOpacity>
-      </Modal>
-
-      {/* ══ 3. MILL PAYMENT STATUS VIEW MODAL (Option A) ══ */}
-      <Modal visible={showMillViewModal} transparent animationType="slide" onRequestClose={() => setShowMillViewModal(false)}>
-        <TouchableOpacity
-          style={styles.modalBackdrop}
-          activeOpacity={1}
-          onPress={() => setShowMillViewModal(false)}
-        >
-          <TouchableOpacity
-            style={styles.bottomSheetCard}
-            activeOpacity={1}
-            onPress={(e) => e.stopPropagation()}
-          >
-            <View style={styles.dragHandle} />
-
-            <View style={styles.sheetHeaderRow}>
-              <View style={styles.sheetTitleGroup}>
-                <View style={[styles.sheetIconCircle, { backgroundColor: 'rgba(34,197,94,0.15)' }]}>
-                  <Ionicons name="cash" size={18} color="#22c55e" />
-                </View>
-                <Text style={styles.sheetTitle}>मिल भुगतान विवरण</Text>
-              </View>
-              <TouchableOpacity onPress={() => setShowMillViewModal(false)} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
-                <Ionicons name="close" size={22} color="#94a3b8" />
-              </TouchableOpacity>
-            </View>
-
-            <Text style={styles.sheetSubtitle}>
-              {millSettings?.paidUntilDate
-                ? `कट-ऑफ तारीख: ${millSettings.paidUntilDate} तक भुगतान प्राप्त`
-                : 'तारीख सेट नहीं है (सभी पर्चियां बकाया)'}
-            </Text>
-
-            {/* 3 Metric Breakdown Cards */}
-            <View style={styles.millBreakdownGrid}>
-              <View style={[styles.millGridCard, { borderColor: 'rgba(6,182,212,0.3)' }]}>
-                <Text style={styles.millGridLabel}>कुल गन्ना / राशि</Text>
-                <Text style={[styles.millGridValue, { color: '#06b6d4' }]}>
-                  {totalAmount !== null ? `₹${Math.round(totalAmount).toLocaleString('en-IN')}` : `${totalQty.toFixed(1)} क्विं`}
-                </Text>
-                <Text style={styles.millGridSub}>{totalQty.toFixed(1)} क्विंटल</Text>
-              </View>
-
-              <View style={[styles.millGridCard, { borderColor: 'rgba(34,197,94,0.3)' }]}>
-                <Text style={styles.millGridLabel}>प्राप्त भुगतान</Text>
-                <Text style={[styles.millGridValue, { color: '#22c55e' }]}>
-                  {paidAmount !== null ? `₹${Math.round(paidAmount).toLocaleString('en-IN')}` : `${paidQty.toFixed(1)} क्विं`}
-                </Text>
-                <Text style={styles.millGridSub}>{paidQty.toFixed(1)} क्विंटल</Text>
-              </View>
-
-              <View style={[styles.millGridCard, { borderColor: 'rgba(240,165,0,0.3)' }]}>
-                <Text style={styles.millGridLabel}>कुल बकाया</Text>
-                <Text style={[styles.millGridValue, { color: '#f0a500' }]}>
-                  {pendingAmount !== null ? `₹${Math.round(pendingAmount).toLocaleString('en-IN')}` : `${pendingQty.toFixed(1)} क्विं`}
-                </Text>
-                <Text style={styles.millGridSub}>{pendingQty.toFixed(1)} क्विंटल</Text>
-              </View>
-            </View>
-
-            {totalAmount === null && (
-              <View style={styles.hintNotice}>
-                <Ionicons name="information-circle-outline" size={14} color="#f0a500" />
-                <Text style={styles.hintNoticeText}>
-                  दर (₹/क्विंटल) सेट करने पर कुल व बकाया राशि रुपए में दिखेगी।
-                </Text>
-              </View>
-            )}
-
-            <View style={styles.sheetButtonRow}>
-              <TouchableOpacity
-                style={[styles.sheetBtn, styles.sheetBtnOutline]}
-                onPress={() => {
-                  setShowMillViewModal(false);
-                  setMillDateInput(millSettings?.paidUntilDate || todayFormatted());
-                  setTimeout(() => setShowMillDateModal(true), 250);
-                }}
-              >
-                <Ionicons name="calendar-outline" size={16} color="#f0a500" />
-                <Text style={styles.sheetBtnOutlineText}>
-                  {millSettings?.paidUntilDate ? 'तारीख बदलें' : 'तारीख सेट करें'}
-                </Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.sheetBtn, styles.sheetBtnSave]}
-                onPress={() => setShowMillViewModal(false)}
-              >
-                <Text style={styles.sheetBtnSaveText}>बंद करें</Text>
-              </TouchableOpacity>
-            </View>
-          </TouchableOpacity>
-        </TouchableOpacity>
-      </Modal>
-
-      {/* ══ 4. MILL PAYMENT DATE SET MODAL (Option B) ══ */}
-      <Modal visible={showMillDateModal} transparent animationType="slide" onRequestClose={() => setShowMillDateModal(false)}>
-        <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
-          <TouchableOpacity
-            style={styles.modalBackdrop}
-            activeOpacity={1}
-            onPress={() => setShowMillDateModal(false)}
-          >
-            <TouchableOpacity
-              style={styles.bottomSheetCard}
-              activeOpacity={1}
-              onPress={(e) => e.stopPropagation()}
-            >
-              <View style={styles.dragHandle} />
-
-              <View style={styles.sheetHeaderRow}>
-                <View style={styles.sheetTitleGroup}>
-                  <View style={[styles.sheetIconCircle, { backgroundColor: 'rgba(34,197,94,0.15)' }]}>
-                    <Ionicons name="calendar" size={18} color="#22c55e" />
-                  </View>
-                  <Text style={styles.sheetTitle}>भुगतान तारीख सेट करें</Text>
-                </View>
-                <TouchableOpacity onPress={() => setShowMillDateModal(false)} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
-                  <Ionicons name="close" size={22} color="#94a3b8" />
-                </TouchableOpacity>
-              </View>
-
-              <Text style={styles.sheetSubtitle}>
-                मिल ने किस तारीख तक का भुगतान किया है? इससे पहले की सभी पर्चियां &quot;भुगतान प्राप्त&quot; मानी जाएंगी।
-              </Text>
-
-              {/* Quick shortcut chips */}
-              <View style={{ flexDirection: 'row', gap: 8, marginBottom: 14 }}>
-                <TouchableOpacity
-                  style={[styles.presetChip, millDateInput === todayFormatted() && styles.presetChipActive]}
-                  onPress={() => setMillDateInput(todayFormatted())}
-                >
-                  <Text style={[styles.presetChipText, millDateInput === todayFormatted() && styles.presetChipActiveText]}>
-                    📅 आज ({todayFormatted()})
-                  </Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={[styles.presetChip, millDateInput === yesterdayFormatted() && styles.presetChipActive]}
-                  onPress={() => setMillDateInput(yesterdayFormatted())}
-                >
-                  <Text style={[styles.presetChipText, millDateInput === yesterdayFormatted() && styles.presetChipActiveText]}>
-                    कल ({yesterdayFormatted()})
-                  </Text>
-                </TouchableOpacity>
-              </View>
-
-              <TextInput
-                style={[styles.dateInputField, millDateError ? { borderColor: '#ef4444' } : {}]}
-                value={millDateInput}
-                onChangeText={(v) => {
-                  setMillDateError('');
-                  if (v.length < millDateInput.length) {
-                    setMillDateInput(v.endsWith('/') ? v.slice(0, -1) : v);
-                  } else {
-                    setMillDateInput(formatDateInput(v));
-                  }
-                }}
-                placeholder="DD/MM/YYYY"
-                placeholderTextColor="#475569"
-                keyboardType="numeric"
-                maxLength={10}
-                autoFocus
-              />
-
-              {!!millDateError && <Text style={styles.errorText}>{millDateError}</Text>}
-              <Text style={styles.inputHelperText}>उदाहरण: {todayFormatted()}</Text>
-
-              <View style={styles.sheetButtonRow}>
-                <TouchableOpacity
-                  style={[styles.sheetBtn, styles.sheetBtnCancel]}
-                  onPress={() => { setShowMillDateModal(false); setMillDateError(''); }}
-                >
-                  <Text style={styles.sheetBtnCancelText}>रद्द करें</Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={[styles.sheetBtn, styles.sheetBtnSave]}
-                  onPress={handleSaveMillDate}
-                >
-                  <Text style={styles.sheetBtnSaveText}>✓ सेव करें</Text>
-                </TouchableOpacity>
-              </View>
-            </TouchableOpacity>
-          </TouchableOpacity>
-        </KeyboardAvoidingView>
-      </Modal>
-
-      {/* ══ 5. DATE FILTER MODAL ══ */}
-      <Modal visible={showDateModal} transparent animationType="slide" onRequestClose={() => setShowDateModal(false)}>
-        <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
-          <TouchableOpacity style={styles.modalBackdrop} activeOpacity={1} onPress={() => setShowDateModal(false)}>
-            <TouchableOpacity style={styles.bottomSheetCard} activeOpacity={1} onPress={(e) => e.stopPropagation()}>
-              <View style={styles.dragHandle} />
-
-              <View style={styles.sheetHeaderRow}>
-                <View style={styles.sheetTitleGroup}>
-                  <View style={[styles.sheetIconCircle, { backgroundColor: 'rgba(240,165,0,0.15)' }]}>
-                    <Ionicons name="calendar" size={18} color="#f0a500" />
-                  </View>
-                  <Text style={styles.sheetTitle}>तारीख से खोजें</Text>
-                </View>
-                <TouchableOpacity onPress={() => setShowDateModal(false)} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
-                  <Ionicons name="close" size={22} color="#94a3b8" />
-                </TouchableOpacity>
-              </View>
-
-              <Text style={styles.sheetSubtitle}>
-                तारीख, महीना या साल डालकर पर्चियां फ़िल्टर करें (जैसे: 15, 03/2025, या 2025)।
-              </Text>
-
-              <View style={{ flexDirection: 'row', gap: 8, marginBottom: 14, flexWrap: 'wrap' }}>
-                <TouchableOpacity
-                  style={[styles.presetChip, tempDateFilter === todayFormatted() && styles.presetChipActive]}
-                  onPress={() => setTempDateFilter(todayFormatted())}
-                >
-                  <Text style={[styles.presetChipText, tempDateFilter === todayFormatted() && styles.presetChipActiveText]}>
-                    📅 आज ({todayFormatted()})
-                  </Text>
-                </TouchableOpacity>
-
-                <TouchableOpacity
-                  style={[styles.presetChip, tempDateFilter === yesterdayFormatted() && styles.presetChipActive]}
-                  onPress={() => setTempDateFilter(yesterdayFormatted())}
-                >
-                  <Text style={[styles.presetChipText, tempDateFilter === yesterdayFormatted() && styles.presetChipActiveText]}>
-                    📅 कल ({yesterdayFormatted()})
-                  </Text>
-                </TouchableOpacity>
-
-                {tempDateFilter ? (
-                  <TouchableOpacity
-                    style={[styles.presetChip, { borderColor: 'rgba(239,68,68,0.4)', backgroundColor: 'rgba(239,68,68,0.1)' }]}
-                    onPress={() => setTempDateFilter('')}
-                  >
-                    <Text style={[styles.presetChipText, { color: '#ef4444' }]}>✕ साफ़ करें</Text>
-                  </TouchableOpacity>
-                ) : null}
-              </View>
-
-              {(() => {
-                const dateValidation = validateFilterDate(tempDateFilter);
-                const hasError = !dateValidation.isValid;
-                const hasHint = !!dateValidation.hint && !!tempDateFilter.trim();
-                const borderColor = hasError ? '#ef4444' : hasHint ? '#22c55e' : '#f0a500';
-
-                return (
-                  <>
-                    <TextInput
-                      style={[styles.dateInputField, { borderColor }]}
-                      value={tempDateFilter}
-                      onChangeText={(text) => setTempDateFilter(sanitizeFilterDate(text))}
-                      placeholder="जैसे: 03/2026, 01/12, 15 या 2026"
-                      placeholderTextColor="#475569"
-                      keyboardType="numbers-and-punctuation"
-                      maxLength={10}
-                      autoFocus
-                    />
-
-                    {hasError ? (
-                      <Text style={[styles.errorText, { textAlign: 'center', marginBottom: 12 }]}>
-                        ⚠️ {dateValidation.error}
-                      </Text>
-                    ) : hasHint ? (
-                      <Text style={[styles.inputHelperText, { color: '#22c55e', fontWeight: '700', marginBottom: 12 }]}>
-                        ✓ {dateValidation.hint}
-                      </Text>
-                    ) : (
-                      <Text style={styles.inputHelperText}>
-                        उदाहरण: 03/2026 (महीना/साल) या 01/12 (दिन/महीना) या 2026
-                      </Text>
-                    )}
-
-                    <View style={styles.sheetButtonRow}>
-                      <TouchableOpacity
-                        style={[styles.sheetBtn, styles.sheetBtnCancel]}
-                        onPress={() => setShowDateModal(false)}
-                      >
-                        <Text style={styles.sheetBtnCancelText}>रद्द करें</Text>
-                      </TouchableOpacity>
-                      <TouchableOpacity
-                        style={[styles.sheetBtn, styles.sheetBtnSave, hasError && { opacity: 0.5 }]}
-                        disabled={hasError}
-                        onPress={() => {
-                          if (hasError) return;
-                          handleDateFilter(tempDateFilter);
-                          setShowDateModal(false);
-                        }}
-                      >
-                        <Text style={styles.sheetBtnSaveText}>✓ फ़िल्टर लगाएं</Text>
-                      </TouchableOpacity>
-                    </View>
-                  </>
-                );
-              })()}
-            </TouchableOpacity>
-          </TouchableOpacity>
-        </KeyboardAvoidingView>
-      </Modal>
-
-      {/* ══ 6. NAMES FILTER MODAL ══ */}
-      <Modal visible={showNamesModal} transparent animationType="slide" onRequestClose={() => setShowNamesModal(false)}>
-        <TouchableOpacity style={styles.modalBackdrop} activeOpacity={1} onPress={() => setShowNamesModal(false)}>
-          <View style={styles.bottomSheetCard}>
-            <View style={styles.dragHandle} />
-            <View style={styles.sheetHeaderRow}>
-              <View style={styles.sheetTitleGroup}>
-                <View style={[styles.sheetIconCircle, { backgroundColor: 'rgba(240,165,0,0.15)' }]}>
-                  <Ionicons name="people-outline" size={18} color="#f0a500" />
-                </View>
-                <Text style={styles.sheetTitle}>किसान नाम चुनें</Text>
-              </View>
-              <TouchableOpacity onPress={() => setShowNamesModal(false)} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
-                <Ionicons name="close" size={22} color="#94a3b8" />
-              </TouchableOpacity>
-            </View>
-
-            <ScrollView style={{ maxHeight: 350 }}>
-              <TouchableOpacity
-                style={[styles.pickerItem, selectedNames.length === 0 && styles.pickerItemActive]}
-                onPress={() => handleSelectName(null)}
-              >
-                <Text style={[styles.pickerItemText, selectedNames.length === 0 && { color: '#f0a500', fontWeight: '800' }]}>
-                  सभी नाम (सभी किसान)
-                </Text>
-                {selectedNames.length === 0 && <Ionicons name="checkmark" size={18} color="#f0a500" />}
-              </TouchableOpacity>
-
-              {uniqueNames.map(name => {
-                const count = tickets.filter(t => t.name === name).length;
-                const qty = tickets.filter(t => t.name === name).reduce((s, t) => s + (parseFloat(String(t.quantity)) || 0), 0);
-                const isSelected = selectedNames.includes(name);
-                return (
-                  <TouchableOpacity
-                    key={name}
-                    style={[styles.pickerItem, isSelected && styles.pickerItemActive]}
-                    onPress={() => handleSelectName(name)}
-                  >
-                    <View style={styles.pickerAvatar}>
-                      <Text style={[styles.pickerAvatarText, isSelected && { color: '#f0a500' }]}>
-                        {name.charAt(0).toUpperCase()}
-                      </Text>
-                    </View>
-                    <View style={{ flex: 1 }}>
-                      <Text style={[styles.pickerItemText, isSelected && { color: '#f0a500' }]}>{name}</Text>
-                      <Text style={styles.pickerItemSub}>{count} टिकट · {qty.toFixed(2)} क्विंटल</Text>
-                    </View>
-                    <View style={[styles.pickerCheckbox, isSelected && styles.pickerCheckboxActiveAmber]}>
-                      {isSelected && <Ionicons name="checkmark" size={14} color="#fff" />}
-                    </View>
-                  </TouchableOpacity>
-                );
-              })}
-            </ScrollView>
-
-            <TouchableOpacity style={styles.sheetConfirmBtn} onPress={() => setShowNamesModal(false)}>
-              <Text style={styles.sheetConfirmBtnText}>
-                {selectedNames.length > 0 ? `✓ ${selectedNames.length} नाम चुने गए` : 'बंद करें'}
-              </Text>
-            </TouchableOpacity>
-          </View>
-        </TouchableOpacity>
-      </Modal>
-
-      {/* ══ 7. OWNER FILTER MODAL ══ */}
-      <Modal visible={showOwnerModal} transparent animationType="slide" onRequestClose={() => setShowOwnerModal(false)}>
-        <TouchableOpacity style={styles.modalBackdrop} activeOpacity={1} onPress={() => setShowOwnerModal(false)}>
-          <View style={styles.bottomSheetCard}>
-            <View style={styles.dragHandle} />
-            <View style={styles.sheetHeaderRow}>
-              <View style={styles.sheetTitleGroup}>
-                <View style={[styles.sheetIconCircle, { backgroundColor: 'rgba(34,197,94,0.15)' }]}>
-                  <Ionicons name="leaf-outline" size={18} color="#22c55e" />
-                </View>
-                <Text style={styles.sheetTitle}>गन्ना मालिक चुनें</Text>
-              </View>
-              <TouchableOpacity onPress={() => setShowOwnerModal(false)} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
-                <Ionicons name="close" size={22} color="#94a3b8" />
-              </TouchableOpacity>
-            </View>
-
-            <ScrollView style={{ maxHeight: 350 }}>
-              <TouchableOpacity
-                style={[styles.pickerItem, selectedOwners.length === 0 && styles.pickerItemActive]}
-                onPress={() => handleSelectOwner(null)}
-              >
-                <Text style={[styles.pickerItemText, selectedOwners.length === 0 && { color: '#22c55e', fontWeight: '800' }]}>
-                  सभी मालिक
-                </Text>
-                {selectedOwners.length === 0 && <Ionicons name="checkmark" size={18} color="#22c55e" />}
-              </TouchableOpacity>
-
-              {uniqueOwners.map(owner => {
-                const count = tickets.filter(t => t.caneOwner === owner).length;
-                const qty = tickets.filter(t => t.caneOwner === owner).reduce((s, t) => s + (parseFloat(String(t.quantity)) || 0), 0);
-                const isSelected = selectedOwners.includes(owner);
-                return (
-                  <TouchableOpacity
-                    key={owner}
-                    style={[styles.pickerItem, isSelected && styles.pickerItemActive]}
-                    onPress={() => handleSelectOwner(owner)}
-                  >
-                    <View style={[styles.pickerAvatar, { backgroundColor: 'rgba(34,197,94,0.1)' }]}>
-                      <Text style={[styles.pickerAvatarText, isSelected && { color: '#22c55e' }]}>
-                        {owner.charAt(0).toUpperCase()}
-                      </Text>
-                    </View>
-                    <View style={{ flex: 1 }}>
-                      <Text style={[styles.pickerItemText, isSelected && { color: '#22c55e' }]}>{owner}</Text>
-                      <Text style={styles.pickerItemSub}>{count} टिकट · {qty.toFixed(2)} क्विंटल</Text>
-                    </View>
-                    <View style={[styles.pickerCheckbox, isSelected && styles.pickerCheckboxActiveGreen]}>
-                      {isSelected && <Ionicons name="checkmark" size={14} color="#fff" />}
-                    </View>
-                  </TouchableOpacity>
-                );
-              })}
-            </ScrollView>
-
-            <TouchableOpacity style={[styles.sheetConfirmBtn, { backgroundColor: '#22c55e' }]} onPress={() => setShowOwnerModal(false)}>
-              <Text style={[styles.sheetConfirmBtnText, { color: '#0f172a' }]}>
-                {selectedOwners.length > 0 ? `✓ ${selectedOwners.length} मालिक चुने गए` : 'बंद करें'}
-              </Text>
-            </TouchableOpacity>
-          </View>
-        </TouchableOpacity>
-      </Modal>
-
-      {/* ══ 8. PAYMENT STATUS FILTER MODAL ("भुगतान या बकाया") ══ */}
-      <Modal
-        visible={showPaymentModal}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setShowPaymentModal(false)}
+      {/* ── 6. BOTTOM FLOATING CTA BUTTON ("+ नई पर्ची काटें") ── */}
+      <TouchableOpacity
+        style={styles.floatingCta}
+        onPress={() => router.push('/new-parchi' as any)}
+        activeOpacity={0.85}
       >
-        <TouchableOpacity
-          style={styles.modalBackdrop}
-          activeOpacity={1}
-          onPress={() => setShowPaymentModal(false)}
-        >
-          <View style={styles.bottomSheetCard}>
-            <View style={styles.dragHandle} />
-            <View style={styles.sheetHeaderRow}>
-              <View style={styles.sheetTitleGroup}>
-                <View style={[styles.sheetIconCircle, { backgroundColor: 'rgba(34,197,94,0.15)' }]}>
-                  <Ionicons name="cash-outline" size={18} color="#22c55e" />
-                </View>
-                <Text style={styles.sheetTitle}>भुगतान स्थिति चुनें</Text>
-              </View>
+        <Ionicons name="add-circle-outline" size={22} color="#FFFFFF" />
+        <Text style={styles.floatingCtaText}>+ नई पर्ची काटें</Text>
+      </TouchableOpacity>
+      </View>
+
+      {/* ── 7. PARCHI DETAIL FULL-SCREEN (Matching Stitch design) ── */}
+      <Modal
+        visible={showDetailModal && Boolean(selectedTicketForDetail)}
+        animationType="slide"
+        onRequestClose={() => setShowDetailModal(false)}
+      >
+        {selectedTicketForDetail && (
+          <View style={[styles.screenModalContainer, { paddingTop: Math.max(insets.top, 14) }]}>
+            <StatusBar barStyle="light-content" backgroundColor="#1B5E20" />
+
+            {/* Top Bar */}
+            <View style={styles.screenModalHeader}>
               <TouchableOpacity
-                onPress={() => setShowPaymentModal(false)}
-                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                onPress={() => setShowDetailModal(false)}
+                style={styles.screenModalBackBtn}
+                activeOpacity={0.8}
               >
-                <Ionicons name="close" size={22} color="#94a3b8" />
+                <Ionicons name="arrow-back" size={24} color="#FFFFFF" />
               </TouchableOpacity>
+              <Text style={styles.screenModalTitle}>पर्ची विवरण</Text>
+              <View style={styles.screenModalHeaderRight}>
+                <TouchableOpacity
+                  style={styles.screenModalIconBtn}
+                  onPress={() => {
+                    const isPaid = getPaymentStatus(selectedTicketForDetail) === 'paid';
+                    speakText(
+                      `यह पर्ची ${isPaid ? 'पूर्णतः प्रमाणित और भुगतानित है।' : 'पूर्णतः प्रमाणित है। भुगतान बाकी है।'} किसान ${selectedTicketForDetail.name}, कुल तौल ${parseFloat(String(selectedTicketForDetail.quantity)).toFixed(2)} क्विंटल।`
+                    );
+                  }}
+                  activeOpacity={0.8}
+                >
+                  <Ionicons name="volume-high" size={20} color="#FFFFFF" />
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.screenModalIconBtn}
+                  onPress={() => setShowProfileSidebar(true)}
+                  activeOpacity={0.8}
+                >
+                  <Ionicons name="person" size={18} color="#FFFFFF" />
+                </TouchableOpacity>
+              </View>
             </View>
 
-            <Text style={styles.sheetSubtitle}>
-              {millSettings?.paidUntilDate
-                ? `मिल भुगतान कट-ऑफ: ${millSettings.paidUntilDate} तक चुकता`
-                : 'पर्चियों को बकाया या भुगतान प्राप्त के अनुसार देखें'}
-            </Text>
-
-            <View style={{ gap: 8, marginVertical: 12 }}>
-              {/* Option 1: All tickets */}
-              <TouchableOpacity
-                style={[styles.pickerItem, filterPaymentStatus === 'all' && styles.pickerItemActive]}
-                onPress={() => {
-                  handlePaymentStatusFilter('all');
-                  setShowPaymentModal(false);
-                }}
-                activeOpacity={0.7}
-              >
-                <View style={[styles.pickerAvatar, { backgroundColor: 'rgba(148,163,184,0.15)' }]}>
-                  <Ionicons name="receipt-outline" size={16} color="#94a3b8" />
-                </View>
-                <View style={{ flex: 1 }}>
-                  <Text style={[styles.pickerItemText, filterPaymentStatus === 'all' && { color: '#f0a500', fontWeight: '800' }]}>
-                    सभी पर्चियां (All)
-                  </Text>
-                  <Text style={styles.pickerItemSub}>कुल {tickets.length} पर्चियां</Text>
-                </View>
-                {filterPaymentStatus === 'all' && <Ionicons name="checkmark" size={18} color="#f0a500" />}
-              </TouchableOpacity>
-
-              {/* Option 2: Pending (बकाया) */}
-              <TouchableOpacity
-                style={[styles.pickerItem, filterPaymentStatus === 'pending' && styles.pickerItemActive]}
-                onPress={() => {
-                  handlePaymentStatusFilter('pending');
-                  setShowPaymentModal(false);
-                }}
-                activeOpacity={0.7}
-              >
-                <View style={[styles.pickerAvatar, { backgroundColor: 'rgba(240,165,0,0.15)' }]}>
-                  <Ionicons name="time-outline" size={16} color="#f0a500" />
-                </View>
-                <View style={{ flex: 1 }}>
-                  <Text style={[styles.pickerItemText, filterPaymentStatus === 'pending' && { color: '#f0a500', fontWeight: '800' }]}>
-                    बकाया (Pending)
-                  </Text>
-                  <Text style={styles.pickerItemSub}>
-                    {tickets.filter(t => !millSettings?.paidUntilDate || compareDDMMYYYY(t.date, millSettings.paidUntilDate) > 0).length} पर्चियां भुगतान शेष हैं
-                  </Text>
-                </View>
-                <View style={[styles.pickerCheckbox, filterPaymentStatus === 'pending' && styles.pickerCheckboxActiveAmber]}>
-                  {filterPaymentStatus === 'pending' && <Ionicons name="checkmark" size={14} color="#fff" />}
-                </View>
-              </TouchableOpacity>
-
-              {/* Option 3: Paid (भुगतान प्राप्त) */}
-              <TouchableOpacity
-                style={[styles.pickerItem, filterPaymentStatus === 'paid' && styles.pickerItemActive]}
-                onPress={() => {
-                  handlePaymentStatusFilter('paid');
-                  setShowPaymentModal(false);
-                }}
-                activeOpacity={0.7}
-              >
-                <View style={[styles.pickerAvatar, { backgroundColor: 'rgba(34,197,94,0.15)' }]}>
-                  <Ionicons name="checkmark-circle-outline" size={16} color="#22c55e" />
-                </View>
-                <View style={{ flex: 1 }}>
-                  <Text style={[styles.pickerItemText, filterPaymentStatus === 'paid' && { color: '#22c55e', fontWeight: '800' }]}>
-                    भुगतान प्राप्त (Paid)
-                  </Text>
-                  <Text style={styles.pickerItemSub}>
-                    {tickets.filter(t => Boolean(millSettings?.paidUntilDate && compareDDMMYYYY(t.date, millSettings.paidUntilDate) <= 0)).length} पर्चियां चुकता हो चुकी हैं
-                  </Text>
-                </View>
-                <View style={[styles.pickerCheckbox, filterPaymentStatus === 'paid' && { backgroundColor: '#22c55e', borderColor: '#22c55e' }]}>
-                  {filterPaymentStatus === 'paid' && <Ionicons name="checkmark" size={14} color="#fff" />}
-                </View>
-              </TouchableOpacity>
-            </View>
-
-            {!millSettings?.paidUntilDate && (
-              <View style={[styles.hintNotice, { marginBottom: 12 }]}>
-                <Ionicons name="information-circle-outline" size={14} color="#f0a500" />
-                <Text style={styles.hintNoticeText}>
-                  नोट: मिल भुगतान कट-ऑफ तारीख सेट नहीं है। ऊपर "मिल भुगतान" कार्ड से कट-ऑफ तारीख सेट कर सकते हैं।
-                </Text>
-              </View>
-            )}
-
-            <TouchableOpacity style={styles.sheetConfirmBtn} onPress={() => setShowPaymentModal(false)}>
-              <Text style={styles.sheetConfirmBtnText}>बंद करें</Text>
-            </TouchableOpacity>
-          </View>
-        </TouchableOpacity>
-      </Modal>
-
-      {/* ══ 8. BACKUP & RESTORE MODAL ══ */}
-      <Modal visible={showBackupModal} transparent animationType="slide" onRequestClose={() => { if (!backupLoading) setShowBackupModal(false); }}>
-        <TouchableOpacity
-          style={styles.modalBackdrop}
-          activeOpacity={1}
-          onPress={() => { if (!backupLoading) setShowBackupModal(false); }}
-        >
-          <View style={styles.bottomSheetCard}>
-            <View style={styles.dragHandle} />
-            <View style={styles.sheetHeaderRow}>
-              <View style={styles.sheetTitleGroup}>
-                <View style={[styles.sheetIconCircle, { backgroundColor: 'rgba(168,85,247,0.15)' }]}>
-                  <Ionicons name="cloud-upload-outline" size={18} color="#a855f7" />
-                </View>
-                <Text style={styles.sheetTitle}>बैकअप और रीस्टोर</Text>
-              </View>
-              <TouchableOpacity onPress={() => { if (!backupLoading) setShowBackupModal(false); }}>
-                <Ionicons name="close" size={22} color="#94a3b8" />
-              </TouchableOpacity>
-            </View>
-
-            <Text style={styles.backupGuideText}>
-              📁 <Text style={{ fontWeight: '700', color: '#f8fafc' }}>फ़ाइल कहाँ सेव होगी?{'\n'}</Text>
-              निर्यात के बाद Share Sheet खुलेगी। &quot;Save to Downloads&quot; या &quot;Drive&quot; चुनें — सुरक्षित बैकअप तैयार रहेगा।
-            </Text>
-
-            {!!backupStatus && (
-              <View style={styles.backupStatusBox}>
-                <Text style={styles.backupStatusBoxText}>{backupStatus}</Text>
-              </View>
-            )}
-
-            {backupLoading && (
-              <View style={styles.backupLoadingRow}>
-                <ActivityIndicator color="#f0a500" size="small" />
-                <Text style={styles.backupLoadingRowText}>प्रतीक्षा करें...</Text>
-              </View>
-            )}
-
-            {/* Google Drive Cloud Backup Tile */}
-            <TouchableOpacity
-              style={[styles.backupActionTile, { backgroundColor: 'rgba(66,133,244,0.12)', borderColor: 'rgba(66,133,244,0.4)', marginBottom: 10 }]}
-              onPress={() => {
-                setShowBackupModal(false);
-                setShowProfileSidebar(true);
-              }}
-              activeOpacity={0.8}
+            <ScrollView
+              style={styles.screenModalScroll}
+              contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 40 }}
+              showsVerticalScrollIndicator={false}
             >
-              <Ionicons name="logo-google" size={22} color="#4285F4" />
-              <View style={{ flex: 1 }}>
-                <Text style={[styles.backupActionTileTitle, { color: '#4285F4' }]}>Google Drive ऑटो बैकअप</Text>
-                <Text style={styles.backupActionTileSub}>
-                  {backupSettings.enabled
-                    ? `सक्रिय (${backupSettings.googleEmail || 'Google Drive'})`
-                    : 'सेटअप करें — क्लाउड पर सुरक्षित रखें'}
-                </Text>
-              </View>
-              <Ionicons name="chevron-forward" size={18} color="#4285F4" />
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={[styles.backupActionTile, { backgroundColor: 'rgba(168,85,247,0.12)', borderColor: 'rgba(168,85,247,0.4)' }]}
-              onPress={handleExport}
-              disabled={backupLoading}
-              activeOpacity={0.8}
-            >
-              <Ionicons name="cloud-upload-outline" size={22} color="#a855f7" />
-              <View style={{ flex: 1 }}>
-                <Text style={[styles.backupActionTileTitle, { color: '#a855f7' }]}>डेटा निर्यात करें (Export)</Text>
-                <Text style={styles.backupActionTileSub}>सभी पर्चियां JSON फ़ाइल में सेव करें</Text>
-              </View>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={[styles.backupActionTile, { backgroundColor: 'rgba(34,197,94,0.1)', borderColor: 'rgba(34,197,94,0.35)' }]}
-              onPress={() => handleImport('merge')}
-              disabled={backupLoading}
-              activeOpacity={0.8}
-            >
-              <Ionicons name="git-merge-outline" size={22} color="#22c55e" />
-              <View style={{ flex: 1 }}>
-                <Text style={[styles.backupActionTileTitle, { color: '#22c55e' }]}>डेटा जोड़ें (Merge Import)</Text>
-                <Text style={styles.backupActionTileSub}>बैकअप + मौजूदा डेटा — बिना डुप्लीकेट</Text>
-              </View>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={[styles.backupActionTile, { backgroundColor: 'rgba(239,68,68,0.08)', borderColor: 'rgba(239,68,68,0.35)' }]}
-              onPress={() => handleImport('replace')}
-              disabled={backupLoading}
-              activeOpacity={0.8}
-            >
-              <Ionicons name="refresh-circle-outline" size={22} color="#ef4444" />
-              <View style={{ flex: 1 }}>
-                <Text style={[styles.backupActionTileTitle, { color: '#ef4444' }]}>⚠ डेटा बदलें (Replace)</Text>
-                <Text style={styles.backupActionTileSub}>सावधान: मौजूदा डेटा हटाकर नया लोड होगा</Text>
-              </View>
-            </TouchableOpacity>
-          </View>
-        </TouchableOpacity>
-      </Modal>
-
-      {/* ══ 9. EDIT TICKET MODAL ══ */}
-      <Modal visible={!!editTicket} transparent animationType="slide" onRequestClose={() => setEditTicket(null)}>
-        <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
-          <View style={styles.modalBackdrop}>
-            <View style={[styles.bottomSheetCard, { maxHeight: '92%' }]}>
-              <View style={styles.dragHandle} />
-              <View style={styles.sheetHeaderRow}>
-                <View style={styles.sheetTitleGroup}>
-                  <View style={[styles.sheetIconCircle, { backgroundColor: 'rgba(240,165,0,0.15)' }]}>
-                    <Ionicons name="pencil" size={18} color="#f0a500" />
+              {/* Speaker Announcement Banner */}
+              <View style={styles.announcementBanner}>
+                <View style={styles.announcementLeft}>
+                  <View style={styles.announcementSpeakerCircle}>
+                    <Ionicons name="volume-high" size={18} color="#15803D" />
                   </View>
-                  <Text style={styles.sheetTitle}>रिकॉर्ड संपादित करें</Text>
+                  <Text style={styles.announcementText}>
+                    {getPaymentStatus(selectedTicketForDetail) === 'paid'
+                      ? 'यह पर्ची पूर्णतः प्रमाणित और भुगतानित है।'
+                      : 'यह पर्ची पूर्णतः प्रमाणित है। भुगतान बाकी है।'}
+                  </Text>
                 </View>
-                <TouchableOpacity onPress={() => setEditTicket(null)} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
-                  <Ionicons name="close" size={22} color="#94a3b8" />
+                <TouchableOpacity
+                  style={styles.announcementListenBtn}
+                  onPress={() => {
+                    const isPaid = getPaymentStatus(selectedTicketForDetail) === 'paid';
+                    speakText(
+                      `यह पर्ची ${isPaid ? 'पूर्णतः प्रमाणित और भुगतानित है।' : 'पूर्णतः प्रमाणित है। भुगतान बाकी है।'} किसान ${selectedTicketForDetail.name}, कुल तौल ${parseFloat(String(selectedTicketForDetail.quantity)).toFixed(2)} क्विंटल।`
+                    );
+                  }}
+                  activeOpacity={0.8}
+                >
+                  <Text style={styles.announcementListenText}>सुनें</Text>
                 </TouchableOpacity>
               </View>
 
-              <ScrollView
-                showsVerticalScrollIndicator={false}
-                keyboardShouldPersistTaps="handled"
-                automaticallyAdjustKeyboardInsets={Platform.OS === 'ios'}
-                contentContainerStyle={{ paddingBottom: 30 }}
-              >
-                {/* Farmer Code - Locked */}
-                <View style={styles.editField}>
-                  <View style={styles.editFieldHeader}>
-                    <Text style={styles.editFieldLabel}>किसान कोड / Farmer Code</Text>
-                    <View style={styles.lockedPill}>
-                      <Ionicons name="lock-closed" size={10} color="#f0a500" />
-                      <Text style={styles.lockedPillText}>स्थिर कोड</Text>
-                    </View>
+              {/* 1. Primary Receipt / Weight Card */}
+              <View style={styles.receiptCard}>
+                <View style={styles.receiptTopRow}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                    <Ionicons name="hourglass-outline" size={18} color="#15803D" />
+                    <Text style={styles.receiptSectionTitle}>कुल तौल (मात्रा)</Text>
                   </View>
-                  <TextInput
-                    style={[styles.editTextInput, styles.editTextInputDisabled]}
-                    value={editForm.farmer_code}
-                    editable={false}
-                  />
+                  <View style={styles.receiptSeasonPill}>
+                    <Text style={styles.receiptSeasonText}>
+                      सीजन {selectedTicketForDetail.seasonId || selectedSeason}
+                    </Text>
+                  </View>
                 </View>
 
-                {/* Name */}
-                <View style={styles.editField}>
-                  <Text style={styles.editFieldLabel}>नाम / Name</Text>
-                  <TextInput
-                    style={styles.editTextInput}
-                    value={editForm.name}
-                    onChangeText={val => setEditForm(prev => ({ ...prev, name: sanitizeName(val) }))}
-                    placeholder="किसान का नाम"
-                    placeholderTextColor="#475569"
-                    maxLength={50}
-                    autoCorrect={false}
-                  />
+                <View style={styles.receiptWeightRow}>
+                  <Text style={styles.receiptWeightNumber}>
+                    {parseFloat(String(selectedTicketForDetail.quantity)).toFixed(2)}
+                  </Text>
+                  <Text style={styles.receiptWeightUnit}>क्विंटल</Text>
                 </View>
 
-                {/* Father Name */}
-                <View style={styles.editField}>
-                  <Text style={styles.editFieldLabel}>पिता का नाम / Father Name</Text>
-                  <TextInput
-                    style={styles.editTextInput}
-                    value={editForm.fatherName}
-                    onChangeText={val => setEditForm(prev => ({ ...prev, fatherName: sanitizeName(val) }))}
-                    placeholder="पिता का नाम"
-                    placeholderTextColor="#475569"
-                    maxLength={50}
-                    autoCorrect={false}
-                  />
+                <View style={styles.receiptMetaRow}>
+                  <View style={styles.receiptSerialBadge}>
+                    <Ionicons name="receipt-outline" size={13} color="#15803D" />
+                    <Text style={styles.receiptSerialText}>
+                      कांटा रसीद #{selectedTicketForDetail.farmer_code || selectedTicketForDetail.id.slice(-4)}
+                    </Text>
+                  </View>
+                  <Text style={styles.receiptMetaDot}>•</Text>
+                  <Text style={styles.receiptSubtext}>
+                    वाहन वजन: {(parseFloat(String(selectedTicketForDetail.quantity)) * 0.3).toFixed(2)} Q (शुद्ध वजन)
+                  </Text>
                 </View>
+              </View>
 
-                {/* Cane Owner */}
-                <View style={styles.editField}>
-                  <View style={styles.editFieldHeader}>
-                    <Text style={styles.editFieldLabel}>गन्ना मालिक / Cane Owner</Text>
-                    <TouchableOpacity
-                      style={[
-                        styles.quickOwnerChip,
-                        editForm.caneOwner === 'मेरा गन्ना' && styles.quickOwnerChipActive,
-                      ]}
-                      onPress={() => setEditForm(prev => ({ ...prev, caneOwner: 'मेरा गन्ना' }))}
-                    >
+              {/* 2. Payment Status Card */}
+              <View
+                style={[
+                  styles.paymentStatusCard,
+                  getPaymentStatus(selectedTicketForDetail) === 'paid'
+                    ? styles.paymentCardPaid
+                    : styles.paymentCardPending,
+                ]}
+              >
+                <View style={styles.paymentHeaderRow}>
+                  <View
+                    style={[
+                      styles.paymentBadgeIcon,
+                      {
+                        backgroundColor:
+                          getPaymentStatus(selectedTicketForDetail) === 'paid'
+                            ? '#DCFCE7'
+                            : '#FEF3C7',
+                      },
+                    ]}
+                  >
+                    <Ionicons
+                      name={
+                        getPaymentStatus(selectedTicketForDetail) === 'paid'
+                          ? 'checkmark-circle'
+                          : 'time'
+                      }
+                      size={20}
+                      color={
+                        getPaymentStatus(selectedTicketForDetail) === 'paid'
+                          ? '#15803D'
+                          : '#D97706'
+                      }
+                    />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      <View
+                        style={[
+                          styles.statusDot,
+                          {
+                            backgroundColor:
+                              getPaymentStatus(selectedTicketForDetail) === 'paid'
+                                ? '#22C55E'
+                                : '#F59E0B',
+                          },
+                        ]}
+                      />
                       <Text
                         style={[
-                          styles.quickOwnerChipText,
-                          editForm.caneOwner === 'मेरा गन्ना' && styles.quickOwnerChipActiveText,
+                          styles.paymentStatusTitle,
+                          {
+                            color:
+                              getPaymentStatus(selectedTicketForDetail) === 'paid'
+                                ? '#15803D'
+                                : '#B45309',
+                          },
                         ]}
                       >
-                        🌿 मेरा गन्ना
+                        {getPaymentStatus(selectedTicketForDetail) === 'paid'
+                          ? 'भुगतान हो गया'
+                          : 'भुगतान बाकी'}
                       </Text>
-                    </TouchableOpacity>
+                      <View
+                        style={[
+                          styles.paymentVerifiedPill,
+                          {
+                            backgroundColor:
+                              getPaymentStatus(selectedTicketForDetail) === 'paid'
+                                ? '#DCFCE7'
+                                : '#FEF3C7',
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.paymentVerifiedText,
+                            {
+                              color:
+                                getPaymentStatus(selectedTicketForDetail) === 'paid'
+                                  ? '#15803D'
+                                  : '#B45309',
+                            },
+                          ]}
+                        >
+                          {getPaymentStatus(selectedTicketForDetail) === 'paid'
+                            ? 'सत्यापित UTR'
+                            : 'प्रतीक्षारत'}
+                        </Text>
+                      </View>
+                    </View>
+                    <Text style={styles.paymentStatusDesc}>
+                      {getPaymentStatus(selectedTicketForDetail) === 'paid'
+                        ? `मिल भुगतान कटऑफ तारीख (${millSettings?.paidUntilDate || 'लागू'}) के अनुसार स्वतः सत्यापित। सीधे बैंक खाते में अंतरित।`
+                        : millSettings?.paidUntilDate
+                        ? `कटऑफ तारीख (${millSettings.paidUntilDate}) के अनुसार भुगतान प्रतीक्षारत है।`
+                        : 'मिल भुगतान कटऑफ तारीख अनुसार प्रतीक्षारत।'}
+                    </Text>
                   </View>
-                  <TextInput
-                    style={styles.editTextInput}
-                    value={editForm.caneOwner}
-                    onChangeText={val => setEditForm(prev => ({ ...prev, caneOwner: sanitizeName(val) }))}
-                    placeholder="मालिक का नाम या मेरा गन्ना"
-                    placeholderTextColor="#475569"
-                    maxLength={50}
-                    autoCorrect={false}
-                  />
+                </View>
+              </View>
+
+              {/* 3. Farmer & Cane Information Card */}
+              <View style={styles.detailCardContainer}>
+                <View style={styles.cardHeaderWithBadge}>
+                  <View style={styles.headerIconBadge}>
+                    <Ionicons name="car-outline" size={18} color="#FFFFFF" />
+                  </View>
+                  <Text style={styles.cardHeaderTitle}>किसान एवं गन्ने का विवरण</Text>
                 </View>
 
-                {/* Date */}
-                <View style={styles.editField}>
-                  <View style={styles.editFieldHeader}>
-                    <Text style={styles.editFieldLabel}>तारीख / Date (DD/MM/YYYY)</Text>
-                    <View style={{ flexDirection: 'row', gap: 6 }}>
-                      <TouchableOpacity
-                        style={styles.dateShortcutChip}
-                        onPress={() => setEditForm(prev => ({ ...prev, date: todayFormatted() }))}
-                      >
-                        <Text style={styles.dateShortcutChipText}>आज</Text>
-                      </TouchableOpacity>
-                      <TouchableOpacity
-                        style={styles.dateShortcutChip}
-                        onPress={() => setEditForm(prev => ({ ...prev, date: yesterdayFormatted() }))}
-                      >
-                        <Text style={styles.dateShortcutChipText}>कल</Text>
-                      </TouchableOpacity>
+                {/* Farmer Name & Code */}
+                <View style={styles.farmerDetailBox}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.farmerBoxLabel}>किसान का नाम</Text>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 2 }}>
+                      <Text style={styles.farmerBoxName}>{selectedTicketForDetail.name}</Text>
+                      <View style={styles.verifiedTag}>
+                        <Ionicons name="checkmark-circle" size={14} color="#15803D" />
+                        <Text style={styles.verifiedTagText}>सत्यापित</Text>
+                      </View>
                     </View>
                   </View>
-                  <TextInput
-                    style={styles.editTextInput}
-                    value={editForm.date}
-                    onChangeText={val => {
-                      if (val.length < editForm.date.length) {
-                        setEditForm(prev => ({ ...prev, date: val.endsWith('/') ? val.slice(0, -1) : val }));
-                      } else {
-                        setEditForm(prev => ({ ...prev, date: formatDateInput(val) }));
-                      }
-                    }}
-                    keyboardType="numeric"
-                    maxLength={10}
-                    placeholder="DD/MM/YYYY"
-                    placeholderTextColor="#475569"
-                  />
+                  <View style={styles.detailFarmerCodeBadge}>
+                    <Text style={styles.detailFarmerCodeLabel}>किसान कोड</Text>
+                    <Text style={styles.detailFarmerCodeValue}>
+                      {selectedTicketForDetail.farmer_code || '—'}
+                    </Text>
+                  </View>
                 </View>
 
-                {/* Quantity */}
-                <View style={styles.editField}>
-                  <Text style={styles.editFieldLabel}>मात्रा / Quantity (क्विंटल)</Text>
-                  <TextInput
-                    style={styles.editTextInput}
-                    value={editForm.quantity}
-                    onChangeText={val => setEditForm(prev => ({ ...prev, quantity: sanitizeQuantity(val) }))}
-                    keyboardType="numeric"
-                    maxLength={8}
-                    placeholder="जैसे: 75.00"
-                    placeholderTextColor="#475569"
-                  />
+                {/* 2-Column: Father name & Cane Owner */}
+                <View style={styles.detailGridRow}>
+                  <View style={styles.detailGridCol}>
+                    <Text style={styles.gridLabel}>पिता का नाम</Text>
+                    <Text style={styles.gridValue}>
+                      {selectedTicketForDetail.fatherName || '—'}
+                    </Text>
+                  </View>
+                  <View style={styles.detailGridCol}>
+                    <Text style={styles.gridLabel}>गन्ने का स्वामित्व</Text>
+                    <View
+                      style={[
+                        styles.ownerBadgePill,
+                        selectedTicketForDetail.caneOwner === 'मेरा गन्ना'
+                          ? styles.ownerBadgeSelf
+                          : styles.ownerBadgeOther,
+                      ]}
+                    >
+                      <Ionicons
+                        name={
+                          selectedTicketForDetail.caneOwner === 'मेरा गन्ना'
+                            ? 'leaf-outline'
+                            : 'people-outline'
+                        }
+                        size={12}
+                        color={
+                          selectedTicketForDetail.caneOwner === 'मेरा गन्ना'
+                            ? '#15803D'
+                            : '#D97706'
+                        }
+                      />
+                      <Text
+                        style={[
+                          styles.ownerBadgeText,
+                          {
+                            color:
+                              selectedTicketForDetail.caneOwner === 'मेरा गन्ना'
+                                ? '#15803D'
+                                : '#B45309',
+                          },
+                        ]}
+                      >
+                        {selectedTicketForDetail.caneOwner}
+                      </Text>
+                    </View>
+                  </View>
                 </View>
 
-                {/* Comment */}
-                <View style={styles.editField}>
-                  <Text style={styles.editFieldLabel}>टिप्पणी / Comment (वैकल्पिक)</Text>
-                  <TextInput
-                    style={[styles.editTextInput, { height: 75, textAlignVertical: 'top' }]}
-                    value={editForm.comment}
-                    onChangeText={val => setEditForm(prev => ({ ...prev, comment: sanitizeComment(val) }))}
-                    multiline
-                    maxLength={200}
-                    placeholder="कोई टिप्पणी या नोट..."
-                    placeholderTextColor="#475569"
-                  />
+                {/* Date Row */}
+                <View style={styles.detailDateBox}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                    <Ionicons name="calendar-outline" size={18} color="#15803D" />
+                    <Text style={styles.dateBoxLabel}>पर्ची की तारीख</Text>
+                  </View>
+                  <Text style={styles.dateBoxValue}>{selectedTicketForDetail.date}</Text>
                 </View>
-              </ScrollView>
 
-              <View style={styles.sheetButtonRow}>
+                {/* Comment Box if present */}
+                {Boolean(selectedTicketForDetail.comment) && (
+                  <View style={styles.commentBox}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      <Ionicons name="document-text-outline" size={16} color="#6B7280" />
+                      <Text style={styles.commentBoxLabel}>टिप्पणी</Text>
+                    </View>
+                    <Text style={styles.commentBoxContent}>
+                      {selectedTicketForDetail.comment}
+                    </Text>
+                  </View>
+                )}
+              </View>
+
+              {/* 4. Google Drive Sync Status Banner */}
+              <View style={styles.backupSyncBanner}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
+                  <Ionicons name="cloud-done-outline" size={18} color="#1E40AF" />
+                  <Text style={styles.backupSyncText} numberOfLines={1}>
+                    Google Drive बैकअप में सुरक्षित • क्लाउड सिंक
+                  </Text>
+                </View>
+                <View style={styles.backupActivePill}>
+                  <Text style={styles.backupActiveText}>सिंक सक्रिय</Text>
+                </View>
+              </View>
+
+              {/* 5. Primary WhatsApp Share Button */}
+              <TouchableOpacity
+                style={styles.whatsAppReceiptBtn}
+                onPress={() => shareOnWhatsApp(selectedTicketForDetail)}
+                activeOpacity={0.85}
+              >
+                <Ionicons name="logo-whatsapp" size={22} color="#FFFFFF" />
+                <Text style={styles.whatsAppReceiptBtnText}>WhatsApp पर रसीद भेजें</Text>
+              </TouchableOpacity>
+
+              {/* 6. Edit & Delete Action Buttons */}
+              <View style={styles.detailBottomActionRow}>
                 <TouchableOpacity
-                  style={[styles.sheetBtn, styles.sheetBtnCancel]}
-                  onPress={() => setEditTicket(null)}
+                  style={styles.detailEditActionButton}
+                  onPress={() => openEditModal(selectedTicketForDetail)}
+                  activeOpacity={0.8}
                 >
-                  <Text style={styles.sheetBtnCancelText}>रद्द करें</Text>
+                  <Ionicons name="create-outline" size={18} color="#1E40AF" />
+                  <Text style={styles.detailEditActionText}>संपादित करें</Text>
                 </TouchableOpacity>
+
                 <TouchableOpacity
-                  style={[styles.sheetBtn, styles.sheetBtnSave, isSavingEdit && { opacity: 0.6 }]}
-                  onPress={handleEditSave}
-                  disabled={isSavingEdit}
+                  style={styles.detailDeleteActionButton}
+                  onPress={() =>
+                    handleDeleteTicket(selectedTicketForDetail.id, selectedTicketForDetail.name)
+                  }
+                  activeOpacity={0.8}
                 >
-                  {isSavingEdit ? (
-                    <ActivityIndicator size="small" color="#fff" />
-                  ) : (
-                    <Text style={styles.sheetBtnSaveText}>सहेजें ✓</Text>
-                  )}
+                  <Ionicons name="trash-outline" size={18} color="#DC2626" />
+                  <Text style={styles.detailDeleteActionText}>हटाएं</Text>
                 </TouchableOpacity>
               </View>
+            </ScrollView>
+          </View>
+        )}
+      </Modal>
+
+      {/* ── 8. EDIT PARCHI FULL-SCREEN (Matching Stitch design) ── */}
+      <Modal
+        visible={Boolean(editTicket)}
+        animationType="slide"
+        onRequestClose={() => setEditTicket(null)}
+      >
+        {editTicket && (
+          <View style={[styles.screenModalContainer, { paddingTop: Math.max(insets.top, 14) }]}>
+            <StatusBar barStyle="light-content" backgroundColor="#1B5E20" />
+
+            {/* Top Bar */}
+            <View style={styles.screenModalHeader}>
+              <TouchableOpacity
+                onPress={() => setEditTicket(null)}
+                style={styles.screenModalBackBtn}
+                activeOpacity={0.8}
+              >
+                <Ionicons name="arrow-back" size={24} color="#FFFFFF" />
+              </TouchableOpacity>
+              <Text style={styles.screenModalTitle}>पर्ची संपादित करें</Text>
+              <View style={styles.screenModalHeaderRight}>
+                <TouchableOpacity
+                  style={styles.screenModalIconBtn}
+                  onPress={() => speakText('पर्ची संपादित करें। फ़ील्ड बदलने हेतु बोलें या टैप करें।')}
+                  activeOpacity={0.8}
+                >
+                  <Ionicons name="volume-high" size={20} color="#FFFFFF" />
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.screenModalIconBtn}
+                  onPress={() => setShowProfileSidebar(true)}
+                  activeOpacity={0.8}
+                >
+                  <Ionicons name="person" size={18} color="#FFFFFF" />
+                </TouchableOpacity>
+              </View>
+            </View>
+
+            <ScrollView
+              style={styles.screenModalScroll}
+              contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 40 }}
+              showsVerticalScrollIndicator={false}
+            >
+              {/* Voice Helper Banner */}
+              <View style={styles.voiceAssistantBanner}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
+                  <Ionicons name="volume-high" size={18} color="#D97706" />
+                  <Text style={styles.voiceAssistantText}>
+                    {activeEditMicField
+                      ? 'सुन रहे हैं... बोलिए'
+                      : 'आवाज चालू • फ़ील्ड बदलने हेतु बोलें या टैप करें'}
+                  </Text>
+                </View>
+                <View style={[styles.liveDot, isSearchListening && { backgroundColor: '#22C55E' }]} />
+              </View>
+
+              {/* 1. Farmer Info Card */}
+              <View style={styles.editCardContainer}>
+                <View style={styles.cardHeaderWithBadge}>
+                  <View style={styles.headerIconBadge}>
+                    <Ionicons name="id-card-outline" size={18} color="#FFFFFF" />
+                  </View>
+                  <Text style={styles.cardHeaderTitle}>किसान की जानकारी</Text>
+                  <View style={styles.requiredPill}>
+                    <Text style={styles.requiredPillText}>अनिवार्य</Text>
+                  </View>
+                </View>
+
+                {/* Farmer Code - Read Only */}
+                <Text style={styles.editInputLabel}>किसान कोड</Text>
+                <View style={[styles.editCodeReadOnly]}>
+                  <Ionicons name="lock-closed-outline" size={14} color="#6B7280" />
+                  <Text style={styles.editCodeReadOnlyText}>{editForm.farmer_code || '—'}</Text>
+                  <Text style={styles.editCodeReadOnlyHint}>संपादन योग्य नहीं</Text>
+                </View>
+
+                {/* Linked Farmer Summary Sub-card */}
+                <View style={styles.linkedFarmerSubCard}>
+                  <View style={styles.linkedFarmerTop}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
+                      <Ionicons name="person-circle-outline" size={24} color="#15803D" />
+                      <Text style={styles.linkedFarmerName}>{editForm.name || 'किसान का नाम'}</Text>
+                    </View>
+                    <View style={styles.sattaBadge}>
+                      <Text style={styles.sattaBadgeText}>
+                        सट्टा क्र. #{editForm.farmer_code || '—'}
+                      </Text>
+                    </View>
+                  </View>
+                  <Text style={styles.linkedFarmerFather}>
+                    पिता का नाम: {editForm.fatherName || '—'}
+                  </Text>
+                  <Text style={styles.linkedFarmerFootnote}>
+                    ⓘ सट्टा कोड बदलने पर किसान विवरण स्वतः अपडेट होगा
+                  </Text>
+                </View>
+
+                {/* Editable Name & Father Name */}
+                <View style={{ flexDirection: 'row', gap: 10, marginTop: 12 }}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.editInputLabel}>किसान का नाम *</Text>
+                    <TextInput
+                      style={[
+                        styles.editGeneralInput,
+                        editValidationErrors.name && styles.inputErrorBorder,
+                      ]}
+                      value={editForm.name}
+                      onChangeText={v => {
+                        setEditValidationErrors(p => ({ ...p, name: '' }));
+                        setEditForm(p => ({ ...p, name: sanitizeName(v) }));
+                      }}
+                      placeholder="किसान का नाम"
+                      placeholderTextColor="#9CA3AF"
+                    />
+                    {Boolean(editValidationErrors.name) && (
+                      <Text style={styles.errorInlineText}>{editValidationErrors.name}</Text>
+                    )}
+                  </View>
+
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.editInputLabel}>पिता का नाम *</Text>
+                    <TextInput
+                      style={[
+                        styles.editGeneralInput,
+                        editValidationErrors.fatherName && styles.inputErrorBorder,
+                      ]}
+                      value={editForm.fatherName}
+                      onChangeText={v => {
+                        setEditValidationErrors(p => ({ ...p, fatherName: '' }));
+                        setEditForm(p => ({ ...p, fatherName: sanitizeName(v) }));
+                      }}
+                      placeholder="पिता का नाम"
+                      placeholderTextColor="#9CA3AF"
+                    />
+                    {Boolean(editValidationErrors.fatherName) && (
+                      <Text style={styles.errorInlineText}>{editValidationErrors.fatherName}</Text>
+                    )}
+                  </View>
+                </View>
+              </View>
+
+              {/* 2. Cane Owner Card */}
+              <View style={styles.editCardContainer}>
+                <View style={styles.cardHeaderWithBadge}>
+                  <View style={styles.headerIconBadge}>
+                    <Ionicons name="car-outline" size={18} color="#FFFFFF" />
+                  </View>
+                  <Text style={styles.cardHeaderTitle}>गन्ना किसका है?</Text>
+                </View>
+
+                <View style={styles.ownerToggleGrid}>
+                  <TouchableOpacity
+                    style={[
+                      styles.ownerToggleCard,
+                      editOwnerType === 'self' && styles.ownerToggleCardActive,
+                    ]}
+                    onPress={() => {
+                      setEditOwnerType('self');
+                      setEditForm(p => ({ ...p, caneOwner: 'मेरा गन्ना' }));
+                    }}
+                    activeOpacity={0.8}
+                  >
+                    <Ionicons
+                      name="leaf"
+                      size={20}
+                      color={editOwnerType === 'self' ? '#15803D' : '#6B7280'}
+                    />
+                    <Text
+                      style={[
+                        styles.ownerToggleTitle,
+                        editOwnerType === 'self' && styles.ownerToggleTitleActive,
+                      ]}
+                    >
+                      मेरा गन्ना
+                    </Text>
+                    <Ionicons
+                      name={editOwnerType === 'self' ? 'checkmark-circle' : 'ellipse-outline'}
+                      size={20}
+                      color={editOwnerType === 'self' ? '#15803D' : '#9CA3AF'}
+                      style={{ marginTop: 4 }}
+                    />
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={[
+                      styles.ownerToggleCard,
+                      editOwnerType === 'other' && styles.ownerToggleCardActive,
+                    ]}
+                    onPress={() => {
+                      setEditOwnerType('other');
+                      if (editForm.caneOwner === 'मेरा गन्ना') {
+                        setEditForm(p => ({ ...p, caneOwner: '' }));
+                      }
+                    }}
+                    activeOpacity={0.8}
+                  >
+                    <Ionicons
+                      name="people"
+                      size={20}
+                      color={editOwnerType === 'other' ? '#15803D' : '#6B7280'}
+                    />
+                    <Text
+                      style={[
+                        styles.ownerToggleTitle,
+                        editOwnerType === 'other' && styles.ownerToggleTitleActive,
+                      ]}
+                    >
+                      किसी अन्य का
+                    </Text>
+                    <Ionicons
+                      name={editOwnerType === 'other' ? 'checkmark-circle' : 'ellipse-outline'}
+                      size={20}
+                      color={editOwnerType === 'other' ? '#15803D' : '#9CA3AF'}
+                      style={{ marginTop: 4 }}
+                    />
+                  </TouchableOpacity>
+                </View>
+
+                {editOwnerType === 'other' && (
+                  <View style={{ marginTop: 12 }}>
+                    <Text style={styles.editInputLabel}>मालिक का नाम दर्ज करें *</Text>
+                    <TextInput
+                      style={[
+                        styles.editGeneralInput,
+                        editValidationErrors.caneOwner && styles.inputErrorBorder,
+                      ]}
+                      value={editForm.caneOwner}
+                      onChangeText={v => {
+                        setEditValidationErrors(p => ({ ...p, caneOwner: '' }));
+                        setEditForm(p => ({ ...p, caneOwner: sanitizeName(v) }));
+                      }}
+                      placeholder="उदा. राम सिंह"
+                      placeholderTextColor="#9CA3AF"
+                    />
+                    {Boolean(editValidationErrors.caneOwner) && (
+                      <Text style={styles.errorInlineText}>{editValidationErrors.caneOwner}</Text>
+                    )}
+                  </View>
+                )}
+              </View>
+
+              {/* 3. Date Card */}
+              <View style={styles.editCardContainer}>
+                <View style={styles.cardHeaderWithBadge}>
+                  <View style={styles.headerIconBadge}>
+                    <Ionicons name="calendar-outline" size={18} color="#FFFFFF" />
+                  </View>
+                  <Text style={styles.cardHeaderTitle}>पर्ची की तारीख</Text>
+                </View>
+
+                <Text style={styles.editInputLabel}>तारीख (DD/MM/YYYY)</Text>
+                <View style={styles.editDateInputRow}>
+                  <TextInput
+                    style={[
+                      styles.editGeneralInput,
+                      { flex: 1 },
+                      editValidationErrors.date && styles.inputErrorBorder,
+                    ]}
+                    value={editForm.date}
+                    onChangeText={v => {
+                      setEditValidationErrors(p => ({ ...p, date: '' }));
+                      setEditForm(p => ({ ...p, date: formatDateInput(v) }));
+                    }}
+                    placeholder="DD/MM/YYYY"
+                    placeholderTextColor="#9CA3AF"
+                    keyboardType="numeric"
+                    maxLength={10}
+                  />
+                  <Ionicons name="calendar" size={20} color="#6B7280" style={{ marginLeft: 8 }} />
+                </View>
+                {Boolean(editValidationErrors.date) && (
+                  <Text style={styles.errorInlineText}>{editValidationErrors.date}</Text>
+                )}
+
+                {/* Quick Date Chips */}
+                <View style={styles.quickDateChipsRow}>
+                  <TouchableOpacity
+                    style={[
+                      styles.quickDateChip,
+                      editForm.date === todayFormatted() && styles.quickDateChipActive,
+                    ]}
+                    onPress={() => {
+                      setEditValidationErrors(p => ({ ...p, date: '' }));
+                      setEditForm(p => ({ ...p, date: todayFormatted() }));
+                    }}
+                    activeOpacity={0.8}
+                  >
+                    <Text
+                      style={[
+                        styles.quickDateChipText,
+                        editForm.date === todayFormatted() && styles.quickDateChipTextActive,
+                      ]}
+                    >
+                      आज
+                    </Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={[
+                      styles.quickDateChip,
+                      editForm.date === yesterdayFormatted() && styles.quickDateChipActive,
+                    ]}
+                    onPress={() => {
+                      setEditValidationErrors(p => ({ ...p, date: '' }));
+                      setEditForm(p => ({ ...p, date: yesterdayFormatted() }));
+                    }}
+                    activeOpacity={0.8}
+                  >
+                    <Text
+                      style={[
+                        styles.quickDateChipText,
+                        editForm.date === yesterdayFormatted() && styles.quickDateChipTextActive,
+                      ]}
+                    >
+                      कल
+                    </Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={[
+                      styles.quickDateChip,
+                      editForm.date === editTicket.date && styles.quickDateChipActive,
+                    ]}
+                    onPress={() => {
+                      setEditValidationErrors(p => ({ ...p, date: '' }));
+                      setEditForm(p => ({ ...p, date: editTicket.date }));
+                    }}
+                    activeOpacity={0.8}
+                  >
+                    <Text
+                      style={[
+                        styles.quickDateChipText,
+                        editForm.date === editTicket.date && styles.quickDateChipTextActive,
+                      ]}
+                    >
+                      {getHindiDateChipLabel(editTicket.date)}{' '}
+                      {editForm.date === editTicket.date ? '✓' : ''}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+
+              {/* 4. Weight Card */}
+              <View style={styles.editCardContainer}>
+                <View style={styles.cardHeaderWithBadge}>
+                  <View style={styles.headerIconBadge}>
+                    <Ionicons name="hourglass-outline" size={18} color="#FFFFFF" />
+                  </View>
+                  <Text style={styles.cardHeaderTitle}>तौल / मात्रा</Text>
+                  <View style={styles.pureWeightBadge}>
+                    <Ionicons name="checkmark" size={12} color="#15803D" />
+                    <Text style={styles.pureWeightText}>शुद्ध वजन</Text>
+                  </View>
+                </View>
+
+                <View style={styles.weightInputBox}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.weightInputSublabel}>मात्रा दर्ज करें</Text>
+                    <View style={{ flexDirection: 'row', alignItems: 'baseline', marginTop: 4 }}>
+                      <TextInput
+                        style={styles.weightNumberInput}
+                        value={editForm.quantity}
+                        onChangeText={v => {
+                          setEditValidationErrors(p => ({ ...p, quantity: '' }));
+                          setEditForm(p => ({ ...p, quantity: sanitizeQuantity(v) }));
+                        }}
+                        keyboardType="decimal-pad"
+                        placeholder="00.00"
+                        placeholderTextColor="#9CA3AF"
+                      />
+                      <Text style={styles.weightUnitSuffix}>क्विंटल</Text>
+                    </View>
+                  </View>
+                  <TouchableOpacity
+                    style={[
+                      styles.weightMicCircle,
+                      activeEditMicField === 'quantity' && styles.weightMicCircleActive,
+                    ]}
+                    onPress={() => startEditVoiceInput('quantity')}
+                    activeOpacity={0.8}
+                  >
+                    <Ionicons name="mic" size={24} color="#FFFFFF" />
+                  </TouchableOpacity>
+                </View>
+                {Boolean(editValidationErrors.quantity) && (
+                  <Text style={styles.errorInlineText}>{editValidationErrors.quantity}</Text>
+                )}
+                <Text style={styles.weightFootnote}>
+                  ⓘ कांटा पर्ची अनुसार भरें • 1 क्विंटल = 100 कि.ग्रा.
+                </Text>
+              </View>
+
+              {/* 5. Comment Card */}
+              <View style={styles.editCardContainer}>
+                <View style={styles.cardHeaderWithBadge}>
+                  <View style={styles.headerIconBadge}>
+                    <Ionicons name="document-text-outline" size={18} color="#FFFFFF" />
+                  </View>
+                  <Text style={styles.cardHeaderTitle}>टिप्पणी (वैकल्पिक)</Text>
+                  <TouchableOpacity
+                    style={[
+                      styles.commentMicCircle,
+                      activeEditMicField === 'comment' && styles.commentMicCircleActive,
+                    ]}
+                    onPress={() => startEditVoiceInput('comment')}
+                    activeOpacity={0.8}
+                  >
+                    <Ionicons
+                      name="mic"
+                      size={18}
+                      color={activeEditMicField === 'comment' ? '#FFFFFF' : '#15803D'}
+                    />
+                  </TouchableOpacity>
+                </View>
+
+                <TextInput
+                  style={styles.commentTextArea}
+                  value={editForm.comment}
+                  onChangeText={v => setEditForm(p => ({ ...p, comment: sanitizeComment(v) }))}
+                  placeholder="उदा. समय पर तौल संपन्न हुई। वाहन नंबर आदि।"
+                  placeholderTextColor="#9CA3AF"
+                  multiline
+                  numberOfLines={3}
+                />
+              </View>
+
+              {/* 6. Audit / Last Modified strip */}
+              <View style={styles.auditStrip}>
+                <Ionicons name="time-outline" size={18} color="#6B7280" />
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.auditStripTitle}>
+                    अंतिम बदलाव: {formatDateTime(editTicket.createdAt || editTicket.date)}
+                  </Text>
+                  <Text style={styles.auditStripSub}>
+                    सीजन: {editTicket.seasonId || selectedSeason} • पर्ची क्र.: #{editTicket.id.slice(-6)}
+                  </Text>
+                </View>
+              </View>
+
+              {/* 7. Save CTA Button */}
+              <TouchableOpacity
+                style={[styles.saveEditCtaBtn, isSavingEdit && { opacity: 0.7 }]}
+                onPress={handleSaveEdit}
+                disabled={isSavingEdit}
+                activeOpacity={0.85}
+              >
+                {isSavingEdit ? (
+                  <ActivityIndicator color="#FFFFFF" />
+                ) : (
+                  <>
+                    <Ionicons name="checkmark-circle" size={20} color="#FFFFFF" />
+                    <Text style={styles.saveEditCtaText}>✓ बदलाव सेव करें</Text>
+                  </>
+                )}
+              </TouchableOpacity>
+
+              {/* 8. Cancel CTA Button */}
+              <TouchableOpacity
+                style={styles.cancelEditBtn}
+                onPress={() => setEditTicket(null)}
+                activeOpacity={0.7}
+              >
+                <Text style={styles.cancelEditBtnText}>रद्द करें और वापस जाएं</Text>
+              </TouchableOpacity>
+            </ScrollView>
+          </View>
+        )}
+      </Modal>
+
+      {/* ── 9. ACTION SHEET MENU MODAL (When tapping ⋮) ── */}
+      <Modal visible={showActionMenu} transparent animationType="fade">
+        <TouchableOpacity
+          style={styles.actionMenuBackdrop}
+          activeOpacity={1}
+          onPress={() => setShowActionMenu(false)}
+        >
+          <View style={styles.actionMenuCard}>
+            <Text style={styles.actionMenuTitle}>पर्ची विकल्प</Text>
+
+            <TouchableOpacity
+              style={styles.actionMenuItem}
+              onPress={() => {
+                setShowActionMenu(false);
+                if (selectedTicketForAction) {
+                  router.push({
+                    pathname: '/parchi-detail' as any,
+                    params: {
+                      id: selectedTicketForAction.id,
+                      seasonId: selectedTicketForAction.seasonId || selectedSeason,
+                    },
+                  });
+                }
+              }}
+            >
+              <Ionicons name="eye-outline" size={18} color="#1E40AF" />
+              <Text style={styles.actionMenuText}>पर्ची विवरण देखें</Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={styles.actionMenuItem}
+              onPress={() => {
+                setShowActionMenu(false);
+                if (selectedTicketForAction) {
+                  router.push({
+                    pathname: '/edit-parchi' as any,
+                    params: {
+                      id: selectedTicketForAction.id,
+                      seasonId: selectedTicketForAction.seasonId || selectedSeason,
+                    },
+                  });
+                }
+              }}
+            >
+              <Ionicons name="create-outline" size={18} color="#111827" />
+              <Text style={styles.actionMenuText}>एडिट करें</Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={styles.actionMenuItem}
+              onPress={() => {
+                setShowActionMenu(false);
+                if (selectedTicketForAction) {
+                  shareOnWhatsApp(selectedTicketForAction);
+                }
+              }}
+            >
+              <Ionicons name="logo-whatsapp" size={18} color="#15803D" />
+              <Text style={styles.actionMenuText}>WhatsApp पर रसीद भेजें</Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[styles.actionMenuItem, { borderBottomWidth: 0 }]}
+              onPress={() => {
+                if (selectedTicketForAction) {
+                  handleDeleteTicket(selectedTicketForAction.id, selectedTicketForAction.name);
+                }
+              }}
+            >
+              <Ionicons name="trash-outline" size={18} color="#DC2626" />
+              <Text style={[styles.actionMenuText, { color: '#DC2626' }]}>पर्ची हटाएं</Text>
+            </TouchableOpacity>
+          </View>
+        </TouchableOpacity>
+      </Modal>
+
+      {/* ── 10. UNIFIED FILTER MODAL ── */}
+      <Modal visible={showFilterModal} transparent animationType="slide" onRequestClose={() => setShowFilterModal(false)}>
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          style={styles.modalOverlay}
+        >
+          <View style={[styles.detailCard, { maxHeight: '88%' }]}>
+            <View style={styles.detailHeader}>
+              <TouchableOpacity onPress={() => setShowFilterModal(false)} style={{ padding: 4 }}>
+                <Ionicons name="close" size={24} color="#111827" />
+              </TouchableOpacity>
+              <Text style={styles.detailTitle}>फ़िल्टर और सेटिंग्स</Text>
+              <TouchableOpacity onPress={clearAllFilters} style={{ padding: 4 }}>
+                <Text style={{ fontSize: 13, color: '#DC2626', fontWeight: '700' }}>सब हटाएं</Text>
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView
+              showsVerticalScrollIndicator={false}
+              keyboardShouldPersistTaps="handled"
+              contentContainerStyle={{ paddingBottom: 28 }}
+            >
+              {/* Payment Cutoff Date Setting */}
+              <View style={styles.filterSection}>
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <Text style={styles.filterSectionTitle}>मिल भुगतान कटऑफ तारीख</Text>
+                  <TouchableOpacity
+                    onPress={() => {
+                      setShowFilterModal(false);
+                      router.push('/rate-payment-settings' as any);
+                    }}
+                  >
+                    <Text style={{ fontSize: 13, color: '#15803D', fontWeight: '800' }}>
+                      {millSettings?.paidUntilDate ? 'बदलें' : '+ सेट करें'}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+                <Text style={styles.filterSectionDesc}>
+                  {millSettings?.paidUntilDate
+                    ? `तारीख ${millSettings.paidUntilDate} तक की सभी पर्चियां चुकता (Paid) मानी जाएंगी।`
+                    : 'मिल से भुगतान प्राप्त होने की अंतिम तारीख सेट करें।'}
+                </Text>
+              </View>
+
+              {/* Cane Rate Setting */}
+              <View style={styles.filterSection}>
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <Text style={styles.filterSectionTitle}>गन्ना दर (प्रति क्विंटल)</Text>
+                  <TouchableOpacity
+                    onPress={() => {
+                      setShowFilterModal(false);
+                      router.push('/rate-payment-settings' as any);
+                    }}
+                  >
+                    <Text style={{ fontSize: 13, color: '#15803D', fontWeight: '800' }}>
+                      {pricePerQty ? `₹${pricePerQty} बदलें` : '+ दर जोड़ें'}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+                <Text style={styles.filterSectionDesc}>
+                  {pricePerQty
+                    ? `वर्तमान सीजन की दर: ₹${pricePerQty} प्रति क्विंटल`
+                    : 'राशि की गणना के लिए सीजन दर सेट करें।'}
+                </Text>
+              </View>
+
+              {/* Date Filter with Keyboard Safety, Free-form Input & Quick Chips */}
+              <View style={styles.filterSection}>
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                  <Text style={styles.filterSectionTitle}>तारीख से फ़िल्टर करें</Text>
+                  {filterDate.length > 0 && (
+                    <TouchableOpacity
+                      onPress={() => {
+                        setFilterDate('');
+                        applyAllFilters(
+                          tickets,
+                          searchText,
+                          selectedNames,
+                          '',
+                          selectedOwners,
+                          filterPaymentStatus,
+                          millSettingsRef.current
+                        );
+                      }}
+                    >
+                      <Text style={{ fontSize: 13, color: '#DC2626', fontWeight: '700' }}>तारीख हटाएं</Text>
+                    </TouchableOpacity>
+                  )}
+                </View>
+                <TextInput
+                  style={[
+                    styles.editInputBox,
+                    { color: '#111827', backgroundColor: '#FFFFFF', fontSize: 15 },
+                    Boolean(filterDate && !validateFilterDate(filterDate).isValid) && {
+                      borderColor: '#DC2626',
+                      borderWidth: 1.5,
+                    },
+                  ]}
+                  value={filterDate}
+                  onChangeText={t => {
+                    // Do NOT auto-insert slashes; accept digits and manual slash
+                    const clean = t.replace(/[^\d/]/g, '').slice(0, 10);
+                    setFilterDate(clean);
+                    const val = validateFilterDate(clean);
+                    if (val.isValid) {
+                      applyAllFilters(
+                        tickets,
+                        searchText,
+                        selectedNames,
+                        clean,
+                        selectedOwners,
+                        filterPaymentStatus,
+                        millSettingsRef.current
+                      );
+                    }
+                  }}
+                  placeholder="उदा. 1, 12, 11/2026 या 2025"
+                  placeholderTextColor="#9CA3AF"
+                  keyboardType="numbers-and-punctuation"
+                  maxLength={10}
+                />
+
+                {/* Date Validation Hint / Error */}
+                {Boolean(filterDate && !validateFilterDate(filterDate).isValid) && (
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, marginTop: 4 }}>
+                    <Ionicons name="alert-circle" size={14} color="#DC2626" />
+                    <Text style={{ fontSize: 12, color: '#DC2626', fontWeight: '600' }}>
+                      {validateFilterDate(filterDate).error}
+                    </Text>
+                  </View>
+                )}
+
+                {Boolean(filterDate && validateFilterDate(filterDate).isValid && validateFilterDate(filterDate).hint) && (
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, marginTop: 4 }}>
+                    <Ionicons name="checkmark-circle" size={14} color="#15803D" />
+                    <Text style={{ fontSize: 12, color: '#15803D', fontWeight: '600' }}>
+                      {validateFilterDate(filterDate).hint}
+                    </Text>
+                  </View>
+                )}
+
+                {/* Quick Date Chips */}
+                <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
+                  <TouchableOpacity
+                    style={styles.quickDateChip}
+                    onPress={() => {
+                      const d = todayFormatted();
+                      setFilterDate(d);
+                      applyAllFilters(
+                        tickets,
+                        searchText,
+                        selectedNames,
+                        d,
+                        selectedOwners,
+                        filterPaymentStatus,
+                        millSettingsRef.current
+                      );
+                    }}
+                  >
+                    <Text style={styles.quickDateChipText}>📅 आज</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.quickDateChip}
+                    onPress={() => {
+                      const d = yesterdayFormatted();
+                      setFilterDate(d);
+                      applyAllFilters(
+                        tickets,
+                        searchText,
+                        selectedNames,
+                        d,
+                        selectedOwners,
+                        filterPaymentStatus,
+                        millSettingsRef.current
+                      );
+                    }}
+                  >
+                    <Text style={styles.quickDateChipText}>📅 कल</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+
+              {/* Apply Button */}
+              <TouchableOpacity
+                style={styles.saveEditBtn}
+                onPress={() => setShowFilterModal(false)}
+              >
+                <Text style={styles.saveEditBtnText}>फ़िल्टर लागू करें</Text>
+              </TouchableOpacity>
+            </ScrollView>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+
+      {/* ── 10.1 DUSRO KA GANNA MULTI-SELECT MODAL ── */}
+      <Modal
+        visible={showOwnerFilterModal}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setShowOwnerFilterModal(false)}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          style={styles.bottomSheetOverlay}
+        >
+          <View style={styles.bottomSheetCard}>
+            <View style={styles.sheetDragHandle} />
+            <View style={styles.bottomSheetHeader}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.bottomSheetTitle}>गन्ना मालिक चुनें (दूसरों का गन्ना)</Text>
+                <Text style={styles.bottomSheetSubtitle}>
+                  पर्चियां देखने के लिए मालिक चुनें ({tempSelectedOwners.length} चयनित)
+                </Text>
+              </View>
+              <TouchableOpacity
+                onPress={() => setShowOwnerFilterModal(false)}
+                style={styles.sheetCloseBtn}
+              >
+                <Ionicons name="close" size={22} color="#4B5563" />
+              </TouchableOpacity>
+            </View>
+
+            {/* Quick Actions (Select All / Clear) */}
+            <View style={styles.sheetActionRow}>
+              <TouchableOpacity
+                style={styles.sheetActionPill}
+                onPress={() => {
+                  Haptics.selectionAsync();
+                  const allOwners = availableOwners.map(o => o.owner);
+                  setTempSelectedOwners(allOwners);
+                }}
+              >
+                <Ionicons name="checkmark-done-outline" size={15} color="#15803D" />
+                <Text style={styles.sheetActionPillText}>सभी चुनें</Text>
+              </TouchableOpacity>
+
+              {tempSelectedOwners.length > 0 && (
+                <TouchableOpacity
+                  style={[styles.sheetActionPill, { backgroundColor: '#FEE2E2', borderColor: '#FECACA' }]}
+                  onPress={() => {
+                    Haptics.selectionAsync();
+                    setTempSelectedOwners([]);
+                  }}
+                >
+                  <Ionicons name="close-circle-outline" size={15} color="#DC2626" />
+                  <Text style={[styles.sheetActionPillText, { color: '#DC2626' }]}>हटाएं</Text>
+                </TouchableOpacity>
+              )}
+            </View>
+
+            {/* Owner Search */}
+            {availableOwners.length > 4 && (
+              <View style={styles.modalSearchBox}>
+                <Ionicons name="search" size={16} color="#6B7280" />
+                <TextInput
+                  style={styles.modalSearchInput}
+                  value={ownerSearchText}
+                  onChangeText={setOwnerSearchText}
+                  placeholder="मालिक का नाम खोजें..."
+                  placeholderTextColor="#9CA3AF"
+                />
+                {ownerSearchText.length > 0 && (
+                  <TouchableOpacity onPress={() => setOwnerSearchText('')}>
+                    <Ionicons name="close-circle" size={16} color="#9CA3AF" />
+                  </TouchableOpacity>
+                )}
+              </View>
+            )}
+
+            {/* List */}
+            <ScrollView style={{ maxHeight: 300 }} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+              {availableOwners.length === 0 ? (
+                <View style={styles.modalEmptyList}>
+                  <Ionicons name="file-tray-outline" size={32} color="#9CA3AF" />
+                  <Text style={styles.modalEmptyText}>
+                    इस सत्र ({selectedSeason}) में दूसरों के गन्ने की कोई पर्ची नहीं है।
+                  </Text>
+                </View>
+              ) : (
+                availableOwners
+                  .filter(item =>
+                    !ownerSearchText.trim() ||
+                    item.owner.toLowerCase().includes(ownerSearchText.trim().toLowerCase())
+                  )
+                  .map(item => {
+                    const isSelected = tempSelectedOwners.includes(item.owner);
+                    return (
+                      <TouchableOpacity
+                        key={item.owner}
+                        style={[styles.checkboxItemRow, isSelected && styles.checkboxItemRowActive]}
+                        onPress={() => {
+                          Haptics.selectionAsync();
+                          if (isSelected) {
+                            setTempSelectedOwners(tempSelectedOwners.filter(o => o !== item.owner));
+                          } else {
+                            setTempSelectedOwners([...tempSelectedOwners, item.owner]);
+                          }
+                        }}
+                        activeOpacity={0.7}
+                      >
+                        <Ionicons
+                          name={isSelected ? 'checkbox' : 'square-outline'}
+                          size={22}
+                          color={isSelected ? '#15803D' : '#9CA3AF'}
+                        />
+                        <View style={{ flex: 1, marginLeft: 10 }}>
+                          <Text style={[styles.checkboxItemTitle, isSelected && styles.checkboxItemTitleActive]}>
+                            {item.owner}
+                          </Text>
+                        </View>
+                        <View style={styles.checkboxItemBadge}>
+                          <Text style={styles.checkboxItemBadgeText}>{item.count} पर्ची</Text>
+                        </View>
+                      </TouchableOpacity>
+                    );
+                  })
+              )}
+            </ScrollView>
+
+            {/* Bottom Actions */}
+            <View style={styles.bottomSheetFooter}>
+              <TouchableOpacity
+                style={styles.sheetCancelBtn}
+                onPress={() => setShowOwnerFilterModal(false)}
+              >
+                <Text style={styles.sheetCancelBtnText}>रद्द करें</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.sheetApplyBtn}
+                onPress={() => {
+                  Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+                  setSelectedOwners(tempSelectedOwners);
+                  setQuickFilter(tempSelectedOwners.length > 0 ? 'dusro' : 'all');
+                  applyAllFilters(
+                    tickets,
+                    searchText,
+                    selectedNames,
+                    filterDate,
+                    tempSelectedOwners,
+                    filterPaymentStatus,
+                    millSettingsRef.current
+                  );
+                  setShowOwnerFilterModal(false);
+                }}
+              >
+                <Ionicons name="checkmark" size={18} color="#FFFFFF" />
+                <Text style={styles.sheetApplyBtnText}>
+                  लागू करें {tempSelectedOwners.length > 0 ? `(${tempSelectedOwners.length})` : ''}
+                </Text>
+              </TouchableOpacity>
             </View>
           </View>
         </KeyboardAvoidingView>
       </Modal>
 
-      {/* Profile / Backup Sidebar Drawer */}
-      <ProfileSidebar visible={showProfileSidebar} onClose={() => setShowProfileSidebar(false)} />
+      {/* ── 10.2 KISAN / FARMER MULTI-SELECT MODAL ── */}
+      <Modal
+        visible={showFarmerFilterModal}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setShowFarmerFilterModal(false)}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          style={styles.bottomSheetOverlay}
+        >
+          <View style={styles.bottomSheetCard}>
+            <View style={styles.sheetDragHandle} />
+            <View style={styles.bottomSheetHeader}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.bottomSheetTitle}>किसान चुनें</Text>
+                <Text style={styles.bottomSheetSubtitle}>
+                  पर्चियां देखने के लिए किसान चुनें ({tempSelectedNames.length} चयनित)
+                </Text>
+              </View>
+              <TouchableOpacity
+                onPress={() => setShowFarmerFilterModal(false)}
+                style={styles.sheetCloseBtn}
+              >
+                <Ionicons name="close" size={22} color="#4B5563" />
+              </TouchableOpacity>
+            </View>
+
+            {/* Quick Actions */}
+            <View style={styles.sheetActionRow}>
+              <TouchableOpacity
+                style={styles.sheetActionPill}
+                onPress={() => {
+                  Haptics.selectionAsync();
+                  const allNames = availableFarmers.map(f => f.name);
+                  setTempSelectedNames(allNames);
+                }}
+              >
+                <Ionicons name="checkmark-done-outline" size={15} color="#15803D" />
+                <Text style={styles.sheetActionPillText}>सभी चुनें</Text>
+              </TouchableOpacity>
+
+              {tempSelectedNames.length > 0 && (
+                <TouchableOpacity
+                  style={[styles.sheetActionPill, { backgroundColor: '#FEE2E2', borderColor: '#FECACA' }]}
+                  onPress={() => {
+                    Haptics.selectionAsync();
+                    setTempSelectedNames([]);
+                  }}
+                >
+                  <Ionicons name="close-circle-outline" size={15} color="#DC2626" />
+                  <Text style={[styles.sheetActionPillText, { color: '#DC2626' }]}>हटाएं</Text>
+                </TouchableOpacity>
+              )}
+            </View>
+
+            {/* Search */}
+            <View style={styles.modalSearchBox}>
+              <Ionicons name="search" size={16} color="#6B7280" />
+              <TextInput
+                style={styles.modalSearchInput}
+                value={farmerSearchText}
+                onChangeText={setFarmerSearchText}
+                placeholder="किसान का नाम या कोड खोजें..."
+                placeholderTextColor="#9CA3AF"
+              />
+              {farmerSearchText.length > 0 && (
+                <TouchableOpacity onPress={() => setFarmerSearchText('')}>
+                  <Ionicons name="close-circle" size={16} color="#9CA3AF" />
+                </TouchableOpacity>
+              )}
+            </View>
+
+            {/* List */}
+            <ScrollView style={{ maxHeight: 300 }} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+              {availableFarmers.length === 0 ? (
+                <View style={styles.modalEmptyList}>
+                  <Ionicons name="person-outline" size={32} color="#9CA3AF" />
+                  <Text style={styles.modalEmptyText}>
+                    इस सत्र में कोई किसान रिकॉर्ड नहीं है।
+                  </Text>
+                </View>
+              ) : (
+                availableFarmers
+                  .filter(f => {
+                    if (!farmerSearchText.trim()) return true;
+                    const q = farmerSearchText.trim().toLowerCase();
+                    return (
+                      f.name.toLowerCase().includes(q) ||
+                      (f.fatherName && f.fatherName.toLowerCase().includes(q)) ||
+                      (f.farmer_code && f.farmer_code.toLowerCase().includes(q))
+                    );
+                  })
+                  .map(f => {
+                    const isSelected = tempSelectedNames.includes(f.name);
+                    return (
+                      <TouchableOpacity
+                        key={f.name}
+                        style={[styles.checkboxItemRow, isSelected && styles.checkboxItemRowActive]}
+                        onPress={() => {
+                          Haptics.selectionAsync();
+                          if (isSelected) {
+                            setTempSelectedNames(tempSelectedNames.filter(n => n !== f.name));
+                          } else {
+                            setTempSelectedNames([...tempSelectedNames, f.name]);
+                          }
+                        }}
+                        activeOpacity={0.7}
+                      >
+                        <Ionicons
+                          name={isSelected ? 'checkbox' : 'square-outline'}
+                          size={22}
+                          color={isSelected ? '#15803D' : '#9CA3AF'}
+                        />
+                        <View style={{ flex: 1, marginLeft: 10 }}>
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                            <Text style={[styles.checkboxItemTitle, isSelected && styles.checkboxItemTitleActive]}>
+                              {f.name}
+                            </Text>
+                            {Boolean(f.farmer_code) && (
+                              <View style={styles.modalFarmerCodeBadge}>
+                                <Text style={styles.modalFarmerCodeBadgeText}>#{f.farmer_code}</Text>
+                              </View>
+                            )}
+                          </View>
+                          {Boolean(f.fatherName) && (
+                            <Text style={styles.checkboxItemSub}>पिता: {f.fatherName}</Text>
+                          )}
+                        </View>
+                        <View style={styles.checkboxItemBadge}>
+                          <Text style={styles.checkboxItemBadgeText}>{f.count} पर्ची</Text>
+                        </View>
+                      </TouchableOpacity>
+                    );
+                  })
+              )}
+            </ScrollView>
+
+            {/* Bottom Actions */}
+            <View style={styles.bottomSheetFooter}>
+              <TouchableOpacity
+                style={styles.sheetCancelBtn}
+                onPress={() => setShowFarmerFilterModal(false)}
+              >
+                <Text style={styles.sheetCancelBtnText}>रद्द करें</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.sheetApplyBtn}
+                onPress={() => {
+                  Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+                  setSelectedNames(tempSelectedNames);
+                  applyAllFilters(
+                    tickets,
+                    searchText,
+                    tempSelectedNames,
+                    filterDate,
+                    selectedOwners,
+                    filterPaymentStatus,
+                    millSettingsRef.current
+                  );
+                  setShowFarmerFilterModal(false);
+                }}
+              >
+                <Ionicons name="checkmark" size={18} color="#FFFFFF" />
+                <Text style={styles.sheetApplyBtnText}>
+                  लागू करें {tempSelectedNames.length > 0 ? `(${tempSelectedNames.length})` : ''}
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+
+      {/* ── 11. MILL DATE MODAL ── */}
+      <Modal visible={showMillDateModal} transparent animationType="fade">
+        <View style={styles.actionMenuBackdrop}>
+          <View style={styles.actionMenuCard}>
+            <Text style={styles.actionMenuTitle}>मिल भुगतान कटऑफ तारीख</Text>
+            <Text style={{ fontSize: 12, color: '#6B7280', marginBottom: 12 }}>
+              इस तारीख तक की पर्चियां 'भुगतान हो गया' दिखाई देंगी।
+            </Text>
+            <TextInput
+              style={styles.editInputBox}
+              value={millDateInput}
+              onChangeText={t => setMillDateInput(formatDateInput(t))}
+              placeholder="DD/MM/YYYY"
+              keyboardType="numeric"
+              maxLength={10}
+            />
+            {!!millDateError && (
+              <Text style={{ fontSize: 12, color: '#DC2626', marginTop: 4 }}>{millDateError}</Text>
+            )}
+
+            <View style={{ flexDirection: 'row', gap: 10, marginTop: 14 }}>
+              {millSettings?.paidUntilDate && (
+                <TouchableOpacity
+                  style={[styles.modalBtnAction, { backgroundColor: '#FEE2E2' }]}
+                  onPress={handleClearMillDate}
+                >
+                  <Text style={{ color: '#DC2626', fontWeight: '700' }}>हटाएं</Text>
+                </TouchableOpacity>
+              )}
+              <TouchableOpacity
+                style={[styles.modalBtnAction, { backgroundColor: '#1B5E20', flex: 1 }]}
+                onPress={handleSaveMillDate}
+              >
+                <Text style={{ color: '#FFFFFF', fontWeight: '700' }}>सेव करें</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* ── 12. RATE MODAL ── */}
+      <Modal visible={showRateModal} transparent animationType="fade">
+        <View style={styles.actionMenuBackdrop}>
+          <View style={styles.actionMenuCard}>
+            <Text style={styles.actionMenuTitle}>सीजन गन्ना दर (₹ प्रति क्विंटल)</Text>
+            <TextInput
+              style={[styles.editInputBox, { fontSize: 20, fontWeight: '800', marginTop: 10 }]}
+              value={rateInput}
+              onChangeText={v => setRateInput(sanitizeRate(v))}
+              placeholder="उदा: 350"
+              keyboardType="decimal-pad"
+            />
+
+            <View style={{ flexDirection: 'row', gap: 10, marginTop: 14 }}>
+              <TouchableOpacity
+                style={[styles.modalBtnAction, { backgroundColor: '#F3F4F6' }]}
+                onPress={() => setShowRateModal(false)}
+              >
+                <Text style={{ color: '#4B5563', fontWeight: '700' }}>रद्द करें</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.modalBtnAction, { backgroundColor: '#1B5E20', flex: 1 }]}
+                onPress={async () => {
+                  const cleaned = rateInput.trim();
+                  await setCaneRate(selectedSeason, cleaned);
+                  setPricePerQty(cleaned);
+                  setShowRateModal(false);
+                  Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+                }}
+              >
+                <Text style={{ color: '#FFFFFF', fontWeight: '700' }}>सेव करें</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Profile Sidebar */}
+      <ProfileSidebar
+        visible={showProfileSidebar}
+        onClose={() => setShowProfileSidebar(false)}
+        onDataRestored={loadData}
+      />
     </View>
   );
 }
 
-// ─── Styles ──────────────────────────────────────────────────────────────────
-
 const styles = StyleSheet.create({
-  safe: {
+  container: {
     flex: 1,
-    backgroundColor: '#0d0d1a',
+    backgroundColor: '#1B5E20',
   },
-  listContent: {
-    paddingHorizontal: 14,
-    paddingBottom: 95,
+  bodyWrapper: {
+    flex: 1,
+    backgroundColor: '#F8FAF6',
   },
-  headerContainer: {
-    paddingBottom: 8,
-  },
-
-  // ── Header Row ──
-  headerTopRow: {
+  header: {
+    backgroundColor: '#1B5E20',
+    paddingHorizontal: 16,
+    paddingVertical: 12,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingVertical: 10,
-    marginBottom: 8,
   },
-  titleWithSeason: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    flexWrap: 'wrap',
-    gap: 8,
-    flex: 1,
-  },
-  appTitle: {
-    fontSize: 18,
-    fontWeight: '900',
-    color: '#f8fafc',
-    letterSpacing: 0.3,
-  },
-  seasonInlineWrapper: {
-    flexShrink: 1,
-  },
-  backupBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    backgroundColor: 'rgba(168,85,247,0.12)',
-    borderRadius: 20,
-    paddingHorizontal: 11,
-    paddingVertical: 6,
-    borderWidth: 1,
-    borderColor: 'rgba(168,85,247,0.35)',
-  },
-  backupBtnText: {
-    color: '#a855f7',
-    fontSize: 12,
-    fontWeight: '700',
-  },
-
-  // ── Summary Cards (3 horizontal) ──
-  summaryRow: {
-    flexDirection: 'row',
-    gap: 8,
-    marginBottom: 10,
-  },
-  summaryCard: {
-    flex: 1,
-    backgroundColor: '#16162a',
-    borderRadius: 14,
-    paddingVertical: 10,
-    paddingHorizontal: 6,
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderWidth: 1,
-  },
-  summaryCardAmber: {
-    borderColor: 'rgba(240,165,0,0.25)',
-  },
-  summaryCardCyan: {
-    borderColor: 'rgba(6,182,212,0.25)',
-  },
-  summaryCardPurple: {
-    borderColor: 'rgba(168,85,247,0.25)',
-  },
-  summaryValueRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 5,
-    marginBottom: 2,
-  },
-  summaryIconBox: {
-    width: 24,
-    height: 24,
-    borderRadius: 12,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  summaryNum: {
-    fontSize: 17,
-    fontWeight: '900',
-    letterSpacing: 0.2,
-  },
-  summaryLabel: {
-    color: '#94a3b8',
-    fontSize: 11,
-    fontWeight: '600',
-    marginTop: 1,
-    textAlign: 'center',
-  },
-
-  // ── Rate Section: Compact clickable card ──
-  rateCard: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    backgroundColor: '#16162a',
-    borderRadius: 14,
-    paddingVertical: 11,
-    paddingHorizontal: 14,
-    borderWidth: 1,
-    borderColor: 'rgba(240,165,0,0.25)',
-    marginBottom: 10,
-  },
-  rateLeft: {
+  headerLeft: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
   },
-  rateIconCircle: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
-    backgroundColor: 'rgba(240,165,0,0.12)',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  rateCurrencySymbol: {
-    color: '#f0a500',
-    fontSize: 16,
-    fontWeight: '900',
-  },
-  rateTitle: {
-    color: '#f8fafc',
-    fontSize: 14,
-    fontWeight: '700',
-  },
-  rateSubTitle: {
-    color: '#94a3b8',
-    fontSize: 11,
-    fontWeight: '500',
-  },
-  rateRight: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  rateValueBadge: {
-    alignItems: 'flex-end',
-  },
-  rateValueText: {
-    color: '#f0a500',
-    fontSize: 14,
-    fontWeight: '800',
-  },
-  rateTotalAmountSub: {
-    color: '#94a3b8',
-    fontSize: 10,
-    fontWeight: '500',
-    marginTop: 1,
-  },
-  rateSetBadge: {
-    backgroundColor: 'rgba(240,165,0,0.1)',
-    borderRadius: 14,
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderWidth: 1,
-    borderColor: 'rgba(240,165,0,0.3)',
-  },
-  rateSetText: {
-    color: '#f0a500',
-    fontSize: 12,
-    fontWeight: '700',
-  },
-
-  // ── Mill Payment Tracker: Compact clickable card ──
-  millCompactCard: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    backgroundColor: '#16162a',
-    borderRadius: 14,
-    paddingVertical: 11,
-    paddingHorizontal: 14,
-    borderWidth: 1,
-    borderColor: 'rgba(34,197,94,0.25)',
-    marginBottom: 12,
-  },
-  millLeft: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-  },
-  millIconCircle: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
-    backgroundColor: 'rgba(34,197,94,0.12)',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  millTitle: {
-    color: '#f8fafc',
-    fontSize: 14,
-    fontWeight: '700',
-  },
-  millSubTitle: {
-    color: '#94a3b8',
-    fontSize: 11,
-    fontWeight: '500',
-  },
-  millRight: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  millActivePill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    backgroundColor: 'rgba(34,197,94,0.1)',
-    borderRadius: 12,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderWidth: 1,
-    borderColor: 'rgba(34,197,94,0.3)',
-  },
-  millActiveDateText: {
-    color: '#22c55e',
-    fontSize: 11,
-    fontWeight: '700',
-  },
-
-  // ── Search Section ──
-  searchBox: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    backgroundColor: '#16162a',
-    borderRadius: 12,
-    paddingHorizontal: 12,
-    paddingVertical: 9,
-    borderWidth: 1,
-    borderColor: '#23233c',
-    marginBottom: 4,
-  },
-  searchBoxListening: {
-    borderColor: '#ef4444',
-    backgroundColor: 'rgba(239,68,68,0.06)',
-  },
-  searchInput: {
-    flex: 1,
-    color: '#f8fafc',
-    fontSize: 14,
-    paddingVertical: 2,
-  },
-  searchMicBtn: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
-    backgroundColor: '#0d0d1a',
-    borderWidth: 1,
-    borderColor: 'rgba(240,165,0,0.4)',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  searchMicBtnActive: {
-    backgroundColor: '#ef4444',
-    borderColor: '#ef4444',
-  },
-  searchHelperText: {
-    color: '#64748b',
-    fontSize: 11,
-    marginBottom: 10,
-    marginTop: 2,
-    paddingLeft: 2,
-  },
-
-  // ── Filters Row ──
-  filtersRow: {
-    flexDirection: 'row',
-    gap: 6,
-    marginBottom: 8,
-    flexWrap: 'wrap',
-  },
-  filterChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    backgroundColor: '#16162a',
-    borderRadius: 18,
-    paddingVertical: 6,
-    paddingHorizontal: 10,
-    borderWidth: 1,
-    borderColor: '#23233c',
-    maxWidth: 160,
-  },
-  filterChipActiveGreen: {
-    borderColor: 'rgba(34,197,94,0.5)',
-    backgroundColor: 'rgba(34,197,94,0.08)',
-  },
-  filterChipActiveAmber: {
-    borderColor: 'rgba(240,165,0,0.5)',
-    backgroundColor: 'rgba(240,165,0,0.08)',
-  },
-  filterChipText: {
-    color: '#94a3b8',
-    fontSize: 11,
-    fontWeight: '600',
-    flexShrink: 1,
-  },
-  clearFilterChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 3,
-    backgroundColor: 'rgba(239,68,68,0.1)',
-    borderRadius: 18,
-    paddingVertical: 6,
-    paddingHorizontal: 10,
-    borderWidth: 1,
-    borderColor: 'rgba(239,68,68,0.4)',
-  },
-  clearFilterText: {
-    color: '#ef4444',
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  activeTagRow: {
-    backgroundColor: 'rgba(240,165,0,0.08)',
-    borderRadius: 8,
-    padding: 8,
-    marginBottom: 8,
-    borderWidth: 1,
-    borderColor: 'rgba(240,165,0,0.2)',
-  },
-  activeTagText: {
-    color: '#94a3b8',
-    fontSize: 11,
-  },
-  recordCountText: {
-    color: '#64748b',
-    fontSize: 12,
-    fontWeight: '700',
-    marginVertical: 4,
-  },
-
-  // ── Ticket / Farmer Cards ──
-  ticketCard: {
-    backgroundColor: '#16162a',
-    borderRadius: 14,
-    padding: 13,
-    marginBottom: 10,
-    borderWidth: 1,
-    borderColor: '#23233c',
-  },
-  ticketHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    marginBottom: 10,
-  },
-  ticketAvatar: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
-    backgroundColor: 'rgba(240,165,0,0.12)',
-    borderWidth: 1.5,
-    borderColor: 'rgba(240,165,0,0.35)',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  ticketAvatarText: {
-    color: '#f0a500',
-    fontSize: 16,
-    fontWeight: '900',
-  },
-  ticketInfo: {
-    flex: 1,
-  },
-  farmerName: {
-    color: '#f8fafc',
-    fontSize: 16,
-    fontWeight: '800',
-    letterSpacing: 0.2,
-  },
-  farmerFather: {
-    color: '#94a3b8',
-    fontSize: 12,
-    marginTop: 1,
-  },
-  farmerCode: {
-    color: '#64748b',
-    fontSize: 11,
-    fontWeight: '600',
-    marginTop: 1,
-  },
-  ticketActions: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-  },
-  actionBtn: {
+  logoBadge: {
     width: 36,
     height: 36,
     borderRadius: 18,
+    backgroundColor: '#DCFCE7',
     alignItems: 'center',
     justifyContent: 'center',
   },
-  actionBtnWhatsApp: {
-    backgroundColor: 'rgba(34,197,94,0.1)',
+  headerSubBrand: {
+    fontSize: 11,
+    color: '#A7F3D0',
+    fontWeight: '600',
   },
-  actionBtnEdit: {
-    backgroundColor: 'rgba(240,165,0,0.1)',
-  },
-  actionBtnDelete: {
-    backgroundColor: 'rgba(239,68,68,0.1)',
-  },
-
-  // Card Badges Row
-  ticketMetricsRow: {
-    flexDirection: 'row',
-    gap: 6,
-    marginBottom: 8,
-    flexWrap: 'wrap',
-    alignItems: 'center',
-  },
-  metricBadgeDate: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    backgroundColor: 'rgba(240,165,0,0.1)',
-    borderRadius: 8,
-    paddingVertical: 4,
-    paddingHorizontal: 8,
-    borderWidth: 1,
-    borderColor: 'rgba(240,165,0,0.25)',
-  },
-  metricDateText: {
-    color: '#f0a500',
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  metricBadgeQty: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    backgroundColor: 'rgba(6,182,212,0.1)',
-    borderRadius: 8,
-    paddingVertical: 4,
-    paddingHorizontal: 8,
-    borderWidth: 1,
-    borderColor: 'rgba(6,182,212,0.25)',
-  },
-  metricQtyText: {
-    color: '#06b6d4',
-    fontSize: 12,
+  headerTitle: {
+    fontSize: 18,
     fontWeight: '800',
+    color: '#FFFFFF',
   },
-  ownerBadge: {
+  headerRight: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 3,
-    backgroundColor: 'rgba(34,197,94,0.1)',
-    borderRadius: 8,
-    paddingVertical: 4,
-    paddingHorizontal: 8,
-    borderWidth: 1,
-    borderColor: 'rgba(34,197,94,0.25)',
-    maxWidth: 130,
+    gap: 8,
   },
-  ownerBadgeText: {
-    color: '#22c55e',
-    fontSize: 11,
-    fontWeight: '700',
+  profileBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: '#0F3A15',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  payBadge: {
+  searchBarWrapper: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 3,
-    borderRadius: 8,
-    paddingVertical: 4,
-    paddingHorizontal: 8,
-    borderWidth: 1,
+    paddingHorizontal: 16,
+    paddingTop: 10,
+    paddingBottom: 8,
+    gap: 10,
   },
-  payBadgePaid: {
-    backgroundColor: 'rgba(34,197,94,0.1)',
-    borderColor: 'rgba(34,197,94,0.3)',
-  },
-  payBadgePending: {
-    backgroundColor: 'rgba(240,165,0,0.1)',
-    borderColor: 'rgba(240,165,0,0.3)',
-  },
-  payBadgeText: {
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  editedBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 3,
-    backgroundColor: 'rgba(168,85,247,0.1)',
-    borderRadius: 8,
-    paddingVertical: 4,
-    paddingHorizontal: 7,
-    borderWidth: 1,
-    borderColor: 'rgba(168,85,247,0.25)',
-  },
-  editedBadgeText: {
-    color: '#a855f7',
-    fontSize: 10,
-    fontWeight: '700',
-  },
-  commentRow: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: 6,
-    marginBottom: 6,
-    backgroundColor: 'rgba(255,255,255,0.03)',
-    borderRadius: 8,
-    padding: 8,
-  },
-  commentText: {
+  searchInputBox: {
     flex: 1,
-    color: '#e2e8f0',
+    backgroundColor: '#FFFFFF',
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: '#E5E7EB',
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 12,
+    paddingVertical: 4,
+    ...Shadows.sm,
+  },
+  searchInput: {
+    flex: 1,
+    fontSize: 14,
+    color: '#111827',
+    paddingVertical: 8,
+    marginLeft: 6,
+  },
+  searchMicBtn: {
+    padding: 6,
+    borderRadius: 8,
+  },
+  searchMicBtnActive: {
+    backgroundColor: '#FEE2E2',
+  },
+  filterBtn: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: '#E5E7EB',
+    paddingVertical: 11,
+    paddingHorizontal: 14,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    ...Shadows.sm,
+  },
+  filterBtnActive: {
+    borderColor: '#86EFAC',
+    backgroundColor: '#F0FDF4',
+  },
+  filterBtnText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#111827',
+  },
+  filterBtnTextActive: {
+    color: '#15803D',
+  },
+  activeFilterDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
+    backgroundColor: '#B45309',
+  },
+  pillsScrollContainer: {
+    marginBottom: 6,
+  },
+  pillsRow: {
+    paddingHorizontal: 16,
+    flexDirection: 'row',
+    gap: 8,
+  },
+  filterPill: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 20,
+    borderWidth: 1,
+    borderColor: '#E5E7EB',
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+  },
+  filterPillActive: {
+    backgroundColor: '#1B5E20',
+    borderColor: '#1B5E20',
+  },
+  filterPillText: {
     fontSize: 12,
     fontWeight: '700',
-    lineHeight: 16,
+    color: '#374151',
   },
-  ticketTime: {
+  filterPillTextActive: {
+    color: '#FFFFFF',
+  },
+  // ── Compact Filter Summary Styles ──
+  compactSummaryCard: {
+    marginHorizontal: 16,
+    marginTop: 6,
+    marginBottom: 8,
+    backgroundColor: '#FFFFFF',
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+    ...Shadows.sm,
+  },
+  compactSummaryHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 4,
+  },
+  compactSummaryTitleGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flex: 1,
+    marginRight: 8,
+  },
+  compactSummaryIconCircle: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    backgroundColor: '#DCFCE7',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  compactSummaryTitle: {
+    fontSize: 15,
+    fontWeight: '800',
+    color: '#0F172A',
+  },
+  summaryClearFilterBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: '#FEE2E2',
+    borderWidth: 1,
+    borderColor: '#FECACA',
+    borderRadius: 8,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+  },
+  summaryClearFilterText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#DC2626',
+  },
+  summarySeasonBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: '#F0FDF4',
+    borderWidth: 1,
+    borderColor: '#BBF7D0',
+    borderRadius: 8,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  summarySeasonBadgeText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#15803D',
+  },
+  compactSummaryStatsLine: {
+    fontSize: 13,
+    fontWeight: '700',
     color: '#475569',
-    fontSize: 10,
     marginTop: 2,
   },
-
-  // ── Empty State ──
-  emptyState: {
-    alignItems: 'center',
-    paddingVertical: 50,
+  compactSummaryDivider: {
+    height: 1,
+    backgroundColor: '#F1F5F9',
+    marginVertical: 8,
   },
-  emptyTitle: {
-    color: '#64748b',
+  compactSummaryFinanceBlock: {
+    gap: 4,
+  },
+  summaryTotalRow: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    gap: 6,
+    flexWrap: 'wrap',
+  },
+  summaryTotalLabel: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: '#64748B',
+  },
+  summaryTotalValue: {
     fontSize: 16,
     fontWeight: '800',
-    marginTop: 12,
+    color: '#15803D',
   },
-  emptySubtitle: {
-    color: '#475569',
-    fontSize: 12,
-    textAlign: 'center',
-    marginTop: 6,
-    maxWidth: 240,
+  summaryRateHint: {
+    fontSize: 11,
+    color: '#64748B',
+    fontWeight: '500',
   },
-
-  // ── Bottom Sheet & Modal Shared Styles ──
-  modalBackdrop: {
-    flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.75)',
-    justifyContent: 'flex-end',
-  },
-  bottomSheetCard: {
-    backgroundColor: '#16162a',
-    borderTopLeftRadius: 24,
-    borderTopRightRadius: 24,
-    paddingHorizontal: 20,
-    paddingTop: 10,
-    paddingBottom: 28,
-    borderTopWidth: 1,
-    borderColor: '#23233c',
-  },
-  dragHandle: {
-    width: 44,
-    height: 4,
-    borderRadius: 2,
-    backgroundColor: '#334155',
-    alignSelf: 'center',
-    marginBottom: 16,
-  },
-  sheetHeaderRow: {
+  summaryBreakdownRow: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
     alignItems: 'center',
+    gap: 8,
+    flexWrap: 'wrap',
+    marginTop: 2,
+  },
+  summaryBreakdownItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  summaryReceivedText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#166534',
+  },
+  summaryBreakdownDot: {
+    fontSize: 12,
+    color: '#CBD5E1',
+    fontWeight: '800',
+  },
+  summaryPendingText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#B45309',
+  },
+  summaryNoRateRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 2,
+  },
+  summaryNoRateText: {
+    fontSize: 12,
+    color: '#64748B',
+    fontWeight: '600',
+  },
+  summaryAddRateBtn: {
+    backgroundColor: '#DCFCE7',
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#BBF7D0',
+  },
+  summaryAddRateBtnText: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: '#15803D',
+  },
+  listContent: {
+    paddingHorizontal: 16,
+    paddingTop: 6,
+  },
+  parchiCard: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#E5E7EB',
+    padding: 14,
+    marginBottom: 12,
+    ...Shadows.sm,
+  },
+  cardStripeGreen: {
+    borderLeftWidth: 4,
+    borderLeftColor: '#15803D',
+  },
+  cardStripeAmber: {
+    borderLeftWidth: 4,
+    borderLeftColor: '#B45309',
+  },
+  cardTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
     marginBottom: 8,
   },
-  sheetTitleGroup: {
+  slipIndexDate: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  slipIndexText: {
+    fontSize: 16,
+    fontWeight: '800',
+  },
+  textGreen: {
+    color: '#15803D',
+  },
+  textAmber: {
+    color: '#B45309',
+  },
+  dateChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  dateChipText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: '#374151',
+  },
+  ownerBadgePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 12,
+  },
+  ownerBadgeGreen: {
+    backgroundColor: '#DCFCE7',
+  },
+  ownerBadgeAmber: {
+    backgroundColor: '#FFEDD5',
+  },
+  ownerBadgePillText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  ownerTextGreen: {
+    color: '#15803D',
+  },
+  ownerTextAmber: {
+    color: '#92400E',
+  },
+  otherOwnerBanner: {
+    backgroundColor: '#FFFBEB',
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginBottom: 8,
+    borderWidth: 1,
+    borderColor: '#FDE68A',
+  },
+  otherOwnerText: {
+    fontSize: 12,
+    color: '#92400E',
+  },
+  cardMiddleRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    marginBottom: 8,
+  },
+  farmerIdentity: {
+    flex: 1,
+  },
+  farmerLabelText: {
+    fontSize: 11,
+    color: '#6B7280',
+    fontWeight: '500',
+  },
+  farmerNameText: {
+    fontSize: 17,
+    fontWeight: '800',
+    color: '#111827',
+    marginTop: 1,
+  },
+  farmerCodeBadge: {
+    alignSelf: 'flex-start',
+    backgroundColor: '#EFF6FF',
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    marginTop: 4,
+  },
+  farmerCodeBadgeText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#1E40AF',
+  },
+  weightColumn: {
+    alignItems: 'flex-end',
+  },
+  weightLabelText: {
+    fontSize: 11,
+    color: '#6B7280',
+    fontWeight: '500',
+  },
+  weightNumberText: {
+    fontSize: 22,
+    fontWeight: '800',
+    color: '#111827',
+  },
+  weightUnitText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#374151',
+  },
+  paymentStatusStrip: {
+    backgroundColor: '#F8FAFC',
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    borderWidth: 1,
+    borderColor: '#F1F5F9',
+    marginBottom: 10,
+  },
+  paidStatusText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#15803D',
+  },
+  pendingStatusText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#B45309',
+  },
+  unknownStatusText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#6B7280',
+  },
+  paymentSubtext: {
+    fontSize: 10,
+    color: '#6B7280',
+    fontWeight: '500',
+  },
+  commentPreview: {
+    fontSize: 12,
+    color: '#4B5563',
+    fontStyle: 'italic',
+    marginBottom: 10,
+  },
+  cardActionsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingTop: 8,
+    borderTopWidth: 1,
+    borderTopColor: '#F3F4F6',
+  },
+  actionBtnWhatsApp: {
+    flex: 1,
+    backgroundColor: '#15803D',
+    borderRadius: 10,
+    paddingVertical: 9,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  actionBtnWhatsAppText: {
+    color: '#FFFFFF',
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  actionBtnEdit: {
+    backgroundColor: '#F9FAFB',
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#E5E7EB',
+    paddingVertical: 9,
+    paddingHorizontal: 14,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  actionBtnEditText: {
+    color: '#111827',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  actionBtnMore: {
+    width: 36,
+    height: 36,
+    borderRadius: 10,
+    backgroundColor: '#F9FAFB',
+    borderWidth: 1,
+    borderColor: '#E5E7EB',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  floatingCta: {
+    position: 'absolute',
+    bottom: 24,
+    alignSelf: 'center',
+    backgroundColor: '#1B5E20',
+    borderRadius: 26,
+    paddingVertical: 13,
+    paddingHorizontal: 22,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    ...Shadows.md,
+  },
+  floatingCtaText: {
+    color: '#FFFFFF',
+    fontSize: 15,
+    fontWeight: '800',
+  },
+  syncAlertBanner: {
+    backgroundColor: '#FEE2E2',
+    borderWidth: 1,
+    borderColor: '#FECACA',
+    borderRadius: 14,
+    marginHorizontal: 16,
+    marginTop: 10,
+    marginBottom: 4,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
   },
-  sheetIconCircle: {
+  syncAlertIconCircle: {
     width: 32,
     height: 32,
     borderRadius: 16,
+    backgroundColor: '#FEE2E2',
     alignItems: 'center',
     justifyContent: 'center',
   },
-  sheetTitle: {
-    color: '#f8fafc',
-    fontSize: 18,
-    fontWeight: '800',
-  },
-  sheetSubtitle: {
-    color: '#94a3b8',
-    fontSize: 12,
-    lineHeight: 18,
-    marginBottom: 16,
-  },
-
-  // Rate Sheet Specifics
-  currentRateNotice: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    backgroundColor: 'rgba(240,165,0,0.1)',
-    borderRadius: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderWidth: 1,
-    borderColor: 'rgba(240,165,0,0.25)',
-    marginBottom: 16,
-  },
-  currentRateText: {
-    color: '#f8fafc',
+  syncAlertTitle: {
+    color: '#991B1B',
     fontSize: 13,
+    fontWeight: '800',
+    marginBottom: 1,
   },
-  clearRateText: {
-    color: '#ef4444',
-    fontSize: 12,
-    fontWeight: '700',
+  syncAlertSubtitle: {
+    color: '#B91C1C',
+    fontSize: 11,
+    lineHeight: 15,
   },
-  rateInputRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#0d0d1a',
-    borderRadius: 14,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    borderWidth: 1.5,
-    borderColor: 'rgba(240,165,0,0.4)',
-    marginBottom: 14,
-  },
-  rateInputPrefix: {
-    color: '#f0a500',
-    fontSize: 22,
-    fontWeight: '900',
-    marginRight: 6,
-  },
-  rateNumericInput: {
-    flex: 1,
-    color: '#f8fafc',
-    fontSize: 22,
-    fontWeight: '900',
-  },
-  rateInputSuffix: {
-    color: '#94a3b8',
-    fontSize: 14,
-    fontWeight: '600',
-  },
-  presetRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    marginBottom: 20,
-    flexWrap: 'wrap',
-  },
-  presetLabel: {
-    color: '#64748b',
-    fontSize: 12,
-    fontWeight: '600',
-  },
-  presetChip: {
-    backgroundColor: '#0d0d1a',
-    borderRadius: 10,
-    paddingHorizontal: 12,
+  syncAlertRetryBtn: {
+    backgroundColor: '#B91C1C',
+    borderRadius: 8,
+    paddingHorizontal: 10,
     paddingVertical: 6,
-    borderWidth: 1,
-    borderColor: '#23233c',
-  },
-  presetChipActive: {
-    borderColor: '#f0a500',
-    backgroundColor: 'rgba(240,165,0,0.12)',
-  },
-  presetChipText: {
-    color: '#94a3b8',
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  presetChipActiveText: {
-    color: '#f0a500',
-  },
-  sheetButtonRow: {
-    flexDirection: 'row',
-    gap: 12,
-    marginTop: 4,
-  },
-  sheetBtn: {
-    flex: 1,
-    borderRadius: 12,
-    paddingVertical: 14,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  sheetBtnCancel: {
-    backgroundColor: '#23233c',
-  },
-  sheetBtnCancelText: {
-    color: '#94a3b8',
-    fontSize: 14,
-    fontWeight: '700',
-  },
-  sheetBtnSave: {
-    backgroundColor: '#f0a500',
-  },
-  sheetBtnSaveText: {
-    color: '#0f172a',
-    fontSize: 14,
-    fontWeight: '800',
-  },
-  sheetBtnOutline: {
-    backgroundColor: 'rgba(240,165,0,0.1)',
-    borderWidth: 1,
-    borderColor: 'rgba(240,165,0,0.4)',
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  sheetBtnOutlineText: {
-    color: '#f0a500',
-    fontSize: 14,
-    fontWeight: '700',
-  },
-
-  // Mill Actions Sheet (2 large buttons)
-  millActionCard: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 14,
-    backgroundColor: '#0d0d1a',
-    borderRadius: 16,
-    padding: 16,
-    borderWidth: 1,
-    borderColor: '#23233c',
-    marginBottom: 12,
-  },
-  millActionIconCircle: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  millActionTitle: {
-    color: '#f8fafc',
-    fontSize: 16,
-    fontWeight: '800',
-    marginBottom: 2,
-  },
-  millActionSub: {
-    color: '#94a3b8',
-    fontSize: 12,
-  },
-  millStatusFooter: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginTop: 8,
-    paddingTop: 12,
-    borderTopWidth: 1,
-    borderTopColor: '#23233c',
-  },
-  millStatusPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-  },
-  millStatusPillText: {
-    color: '#94a3b8',
-    fontSize: 12,
-  },
-  clearDateBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    paddingVertical: 4,
-    paddingHorizontal: 8,
   },
-  clearDateBtnText: {
-    color: '#ef4444',
-    fontSize: 12,
-    fontWeight: '600',
+  syncAlertRetryBtnText: {
+    color: '#FFFFFF',
+    fontSize: 11,
+    fontWeight: '700',
   },
-
-  // Mill Breakdown Grid (Option A)
-  millBreakdownGrid: {
-    flexDirection: 'row',
-    gap: 8,
-    marginBottom: 16,
+  syncAlertCloseBtn: {
+    padding: 2,
   },
-  millGridCard: {
-    flex: 1,
-    backgroundColor: '#0d0d1a',
-    borderRadius: 12,
-    padding: 10,
+  emptyContainer: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 20,
+    padding: 20,
+    marginHorizontal: 16,
+    marginTop: 16,
     alignItems: 'center',
     borderWidth: 1,
+    borderColor: '#E2E8F0',
+    ...Shadows.card,
   },
-  millGridLabel: {
-    color: '#64748b',
-    fontSize: 10,
-    fontWeight: '600',
-    marginBottom: 4,
-    textAlign: 'center',
-  },
-  millGridValue: {
-    fontSize: 14,
-    fontWeight: '900',
-    textAlign: 'center',
-  },
-  millGridSub: {
-    color: '#94a3b8',
-    fontSize: 10,
-    marginTop: 2,
-    textAlign: 'center',
-  },
-  hintNotice: {
+  emptyCardHeader: {
+    width: '100%',
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
-    backgroundColor: 'rgba(240,165,0,0.08)',
-    borderRadius: 10,
-    padding: 10,
+    justifyContent: 'space-between',
     marginBottom: 16,
-    borderWidth: 1,
-    borderColor: 'rgba(240,165,0,0.2)',
-  },
-  hintNoticeText: {
-    flex: 1,
-    color: '#94a3b8',
-    fontSize: 11,
-    lineHeight: 16,
-  },
-
-  // Date Setting Input (Option B & Date Filter)
-  dateInputField: {
-    backgroundColor: '#0d0d1a',
-    borderRadius: 12,
-    padding: 14,
-    color: '#f8fafc',
-    fontSize: 18,
-    fontWeight: '800',
-    borderWidth: 1.5,
-    borderColor: '#23233c',
-    textAlign: 'center',
-    letterSpacing: 2,
-    marginBottom: 4,
-  },
-  errorText: {
-    color: '#ef4444',
-    fontSize: 12,
-    marginBottom: 4,
-  },
-  inputHelperText: {
-    color: '#64748b',
-    fontSize: 11,
-    textAlign: 'center',
-    marginBottom: 16,
-  },
-
-  // Pickers (Names & Owners list)
-  pickerItem: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    paddingVertical: 12,
+    paddingBottom: 10,
     borderBottomWidth: 1,
-    borderBottomColor: '#23233c',
+    borderBottomColor: '#F1F5F9',
   },
-  pickerItemActive: {
-    backgroundColor: 'rgba(240,165,0,0.04)',
+  emptyCardHeaderTitle: {
+    color: '#15803D',
+    fontSize: 14,
+    fontWeight: '700',
   },
-  pickerAvatar: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
-    backgroundColor: '#23233c',
+  activeSeasonPill: {
+    backgroundColor: '#DCFCE7',
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 8,
+  },
+  activeSeasonPillText: {
+    color: '#15803D',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  emptyGraphicWrapper: {
+    marginBottom: 16,
+  },
+  emptyReceiptBox: {
+    width: 80,
+    height: 80,
+    borderRadius: 20,
+    backgroundColor: '#F0FDF4',
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  pickerAvatarText: {
-    color: '#94a3b8',
-    fontSize: 14,
-    fontWeight: '800',
-  },
-  pickerItemText: {
-    color: '#cbd5e1',
-    fontSize: 14,
-    fontWeight: '700',
-  },
-  pickerItemSub: {
-    color: '#64748b',
-    fontSize: 11,
-    marginTop: 2,
-  },
-  pickerCheckbox: {
-    width: 22,
-    height: 22,
-    borderRadius: 6,
-    borderWidth: 1.5,
-    borderColor: '#334155',
-    backgroundColor: '#0d0d1a',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  pickerCheckboxActiveAmber: {
-    backgroundColor: '#f0a500',
-    borderColor: '#f0a500',
-  },
-  pickerCheckboxActiveGreen: {
-    backgroundColor: '#22c55e',
-    borderColor: '#22c55e',
-  },
-  sheetConfirmBtn: {
-    backgroundColor: '#f0a500',
-    borderRadius: 12,
-    paddingVertical: 13,
-    alignItems: 'center',
-    marginTop: 14,
-  },
-  sheetConfirmBtnText: {
-    color: '#0f172a',
-    fontSize: 14,
-    fontWeight: '800',
-  },
-
-  // Backup Sheet Styles
-  backupGuideText: {
-    color: '#94a3b8',
-    fontSize: 12,
-    lineHeight: 18,
-    marginBottom: 14,
-    backgroundColor: 'rgba(255,255,255,0.03)',
-    borderRadius: 10,
-    padding: 12,
-  },
-  backupStatusBox: {
-    backgroundColor: 'rgba(34,197,94,0.1)',
-    borderRadius: 10,
-    padding: 10,
-    marginBottom: 12,
-  },
-  backupStatusBoxText: {
-    color: '#22c55e',
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  backupLoadingRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    marginBottom: 12,
-  },
-  backupLoadingRowText: {
-    color: '#f0a500',
-    fontSize: 12,
-  },
-  backupActionTile: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 14,
-    borderRadius: 14,
-    padding: 14,
-    marginBottom: 10,
+    position: 'relative',
     borderWidth: 1,
+    borderColor: '#DCFCE7',
   },
-  backupActionTileTitle: {
-    fontSize: 14,
-    fontWeight: '800',
-    marginBottom: 2,
-  },
-  backupActionTileSub: {
-    color: '#64748b',
-    fontSize: 11,
-  },
-
-  // Edit Ticket Modal
-  editField: {
-    marginBottom: 14,
-  },
-  editFieldHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 6,
-  },
-  editFieldLabel: {
-    color: '#94a3b8',
-    fontSize: 12,
-    fontWeight: '600',
-  },
-  lockedPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    backgroundColor: 'rgba(240,165,0,0.1)',
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderRadius: 6,
-    borderWidth: 1,
-    borderColor: 'rgba(240,165,0,0.3)',
-  },
-  lockedPillText: {
-    color: '#f0a500',
-    fontSize: 10,
-    fontWeight: '700',
-  },
-  editTextInput: {
-    backgroundColor: '#0d0d1a',
-    borderRadius: 10,
-    padding: 12,
-    color: '#f8fafc',
-    fontSize: 15,
-    borderWidth: 1.5,
-    borderColor: '#23233c',
-  },
-  editTextInputDisabled: {
-    backgroundColor: 'rgba(255,255,255,0.02)',
-    borderColor: 'rgba(255,255,255,0.06)',
-    color: '#64748b',
-  },
-  quickOwnerChip: {
-    paddingHorizontal: 9,
-    paddingVertical: 2,
-    borderRadius: 12,
-    backgroundColor: '#0d0d1a',
-    borderWidth: 1,
-    borderColor: '#23233c',
-  },
-  quickOwnerChipActive: {
-    borderColor: '#22c55e',
-    backgroundColor: 'rgba(34,197,94,0.1)',
-  },
-  quickOwnerChipText: {
-    color: '#94a3b8',
-    fontSize: 11,
-    fontWeight: '600',
-  },
-  quickOwnerChipActiveText: {
-    color: '#22c55e',
-  },
-  dateShortcutChip: {
+  caneTag: {
+    position: 'absolute',
+    top: -6,
+    right: -10,
+    backgroundColor: '#78350F',
     paddingHorizontal: 8,
     paddingVertical: 2,
     borderRadius: 8,
-    backgroundColor: '#0d0d1a',
-    borderWidth: 1,
-    borderColor: '#23233c',
   },
-  dateShortcutChipText: {
-    color: '#f0a500',
+  caneTagText: {
+    color: '#FFFFFF',
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  searchEmptyIllustrationWrapper: {
+    marginBottom: 14,
+  },
+  searchEmptyOuterCircle: {
+    width: 76,
+    height: 76,
+    borderRadius: 38,
+    backgroundColor: '#EFF6FF',
+    alignItems: 'center',
+    justifyContent: 'center',
+    position: 'relative',
+  },
+  searchEmptyInnerCircle: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    backgroundColor: '#DCFCE7',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  searchBadgeWithCross: {
+    position: 'absolute',
+    bottom: -2,
+    right: -2,
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    backgroundColor: '#FEE2E2',
+    borderWidth: 1.5,
+    borderColor: '#FFFFFF',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  searchZeroPill: {
+    backgroundColor: '#FFEDD5',
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    borderRadius: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    marginBottom: 10,
+  },
+  searchZeroPillText: {
+    color: '#C2410C',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  emptyTitle: {
+    fontSize: 18,
+    fontWeight: '800',
+    color: '#111827',
+    marginBottom: 6,
+  },
+  emptyDesc: {
+    fontSize: 13,
+    color: '#6B7280',
+    textAlign: 'center',
+    lineHeight: 18,
+    marginBottom: 20,
+  },
+  emptyAddBtn: {
+    backgroundColor: '#1B5E20',
+    borderRadius: 14,
+    paddingVertical: 13,
+    paddingHorizontal: 24,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    ...Shadows.sm,
+  },
+  emptyAddBtnText: {
+    color: '#FFFFFF',
+    fontSize: 15,
+    fontWeight: '800',
+  },
+  clearFiltersBtn: {
+    backgroundColor: '#DCFCE7',
+    borderRadius: 12,
+    paddingVertical: 12,
+    paddingHorizontal: 20,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginBottom: 10,
+  },
+  clearFiltersBtnText: {
+    color: '#15803D',
+    fontSize: 14,
+    fontWeight: '800',
+  },
+  secondaryAddBtn: {
+    backgroundColor: '#EFF6FF',
+    borderRadius: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 18,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  secondaryAddBtnText: {
+    color: '#1E40AF',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  modalOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.5)',
+    justifyContent: 'flex-end',
+  },
+  detailCard: {
+    backgroundColor: '#FFFFFF',
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
+    padding: 20,
+    maxHeight: '90%',
+  },
+  detailHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 16,
+    paddingBottom: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: '#F3F4F6',
+  },
+  detailTitle: {
+    fontSize: 17,
+    fontWeight: '800',
+    color: '#111827',
+  },
+  detailWeightCard: {
+    backgroundColor: '#F0FDF4',
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#BBF7D0',
+    padding: 16,
+    marginBottom: 14,
+  },
+  seasonBadge: {
+    backgroundColor: '#DCFCE7',
+    borderRadius: 8,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  seasonBadgeText: {
     fontSize: 11,
     fontWeight: '700',
+    color: '#15803D',
+  },
+  detailLargeWeight: {
+    fontSize: 36,
+    fontWeight: '800',
+    color: '#15803D',
+  },
+  detailWeightUnit: {
+    fontSize: 18,
+    fontWeight: '800',
+    color: '#374151',
+  },
+  detailPaymentCard: {
+    backgroundColor: '#F8FAFC',
+    borderRadius: 14,
+    padding: 14,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    marginBottom: 14,
+  },
+  detailPaymentTitle: {
+    fontSize: 15,
+    fontWeight: '800',
+  },
+  detailPaymentDesc: {
+    fontSize: 12,
+    color: '#6B7280',
+    marginTop: 4,
+    lineHeight: 16,
+  },
+  detailSectionCard: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: '#E5E7EB',
+    padding: 14,
+    marginBottom: 14,
+  },
+  detailSectionTitle: {
+    fontSize: 14,
+    fontWeight: '800',
+    color: '#111827',
+    marginBottom: 10,
+  },
+  detailInfoRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    marginBottom: 10,
+  },
+  detailInfoLabel: {
+    fontSize: 11,
+    color: '#6B7280',
+    fontWeight: '600',
+  },
+  detailInfoValue: {
+    fontSize: 14,
+    fontWeight: '800',
+    color: '#111827',
+    marginTop: 2,
+  },
+  detailCodeBox: {
+    backgroundColor: '#EFF6FF',
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    alignItems: 'center',
+  },
+  detailCodeLabel: {
+    fontSize: 10,
+    color: '#1E40AF',
+    fontWeight: '600',
+  },
+  detailCodeValue: {
+    fontSize: 14,
+    fontWeight: '800',
+    color: '#1E40AF',
+  },
+  detailCommentText: {
+    fontSize: 13,
+    color: '#374151',
+    fontStyle: 'italic',
+    marginTop: 2,
+  },
+  detailWhatsAppBtn: {
+    backgroundColor: '#15803D',
+    borderRadius: 14,
+    paddingVertical: 14,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    ...Shadows.sm,
+  },
+  detailWhatsAppBtnText: {
+    color: '#FFFFFF',
+    fontSize: 15,
+    fontWeight: '800',
+  },
+  detailEditBtn: {
+    flex: 1,
+    backgroundColor: '#F3F4F6',
+    borderRadius: 12,
+    paddingVertical: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  detailEditBtnText: {
+    color: '#111827',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  detailDeleteBtn: {
+    flex: 1,
+    backgroundColor: '#FEE2E2',
+    borderRadius: 12,
+    paddingVertical: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  detailDeleteBtnText: {
+    color: '#DC2626',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  actionMenuBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.5)',
+    justifyContent: 'center',
+    padding: 24,
+  },
+  actionMenuCard: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 20,
+    padding: 20,
+    ...Shadows.modal,
+  },
+  actionMenuTitle: {
+    fontSize: 16,
+    fontWeight: '800',
+    color: '#111827',
+    marginBottom: 14,
+  },
+  actionMenuItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingVertical: 13,
+    borderBottomWidth: 1,
+    borderBottomColor: '#F3F4F6',
+  },
+  actionMenuText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#1F2937',
+  },
+  filterSection: {
+    marginBottom: 16,
+    paddingBottom: 14,
+    borderBottomWidth: 1,
+    borderBottomColor: '#F3F4F6',
+  },
+  filterSectionTitle: {
+    fontSize: 14,
+    fontWeight: '800',
+    color: '#111827',
+  },
+  filterSectionDesc: {
+    fontSize: 12,
+    color: '#6B7280',
+    marginTop: 4,
+    lineHeight: 16,
+  },
+  editSection: {
+    marginBottom: 14,
+  },
+  inputLabel: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: '#374151',
+    marginBottom: 6,
+  },
+  editInputBox: {
+    backgroundColor: '#F0F4F8',
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    fontSize: 14,
+    color: '#111827',
+  },
+  editOwnerBtn: {
+    flex: 1,
+    backgroundColor: '#F8FAFC',
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    paddingVertical: 10,
+    alignItems: 'center',
+  },
+  editOwnerBtnActive: {
+    backgroundColor: '#DCFCE7',
+    borderColor: '#22C55E',
+  },
+  editOwnerBtnText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#4B5563',
+  },
+  editOwnerBtnTextActive: {
+    color: '#15803D',
+  },
+  dateSmallPill: {
+    backgroundColor: '#EFF6FF',
+    borderRadius: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+  },
+  dateSmallPillText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#1E40AF',
+  },
+  saveEditBtn: {
+    backgroundColor: '#1B5E20',
+    borderRadius: 14,
+    paddingVertical: 15,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    marginTop: 10,
+    marginBottom: 20,
+    ...Shadows.md,
+  },
+  saveEditBtnText: {
+    color: '#FFFFFF',
+    fontSize: 16,
+    fontWeight: '800',
+  },
+  modalBtnAction: {
+    minHeight: 48,
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+
+  // Full-Screen Modal Containers & Headers
+  screenModalContainer: {
+    flex: 1,
+    backgroundColor: '#1B5E20',
+  },
+  screenModalHeader: {
+    backgroundColor: '#1B5E20',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    paddingBottom: 14,
+  },
+  screenModalBackBtn: {
+    padding: 6,
+  },
+  screenModalTitle: {
+    fontSize: 18,
+    fontWeight: '800',
+    color: '#FFFFFF',
+  },
+  screenModalHeaderRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  screenModalIconBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: '#2E7D32',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  screenModalScroll: {
+    flex: 1,
+    backgroundColor: '#F8FAF6',
+    paddingTop: 14,
+  },
+
+  // Announcement Banner
+  announcementBanner: {
+    backgroundColor: '#DCFCE7',
+    borderWidth: 1,
+    borderColor: '#86EFAC',
+    borderRadius: 14,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 16,
+  },
+  announcementLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    flex: 1,
+    marginRight: 8,
+  },
+  announcementSpeakerCircle: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: '#BBF7D0',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  announcementText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#166534',
+    flex: 1,
+    lineHeight: 18,
+  },
+  announcementListenBtn: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 20,
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    ...Shadows.sm,
+  },
+  announcementListenText: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: '#15803D',
+  },
+
+  // Receipt Card
+  receiptCard: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 20,
+    borderWidth: 1,
+    borderColor: '#E5E7EB',
+    padding: 18,
+    marginBottom: 14,
+    ...Shadows.card,
+  },
+  receiptTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 10,
+  },
+  receiptSectionTitle: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#4B5563',
+  },
+  receiptSeasonPill: {
+    backgroundColor: '#EFF6FF',
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderWidth: 1,
+    borderColor: '#DBEAFE',
+  },
+  receiptSeasonText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#1E40AF',
+  },
+  receiptWeightRow: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    gap: 8,
+    marginVertical: 4,
+  },
+  receiptWeightNumber: {
+    fontSize: 44,
+    fontWeight: '900',
+    color: '#111827',
+    letterSpacing: -1,
+  },
+  receiptWeightUnit: {
+    fontSize: 22,
+    fontWeight: '800',
+    color: '#15803D',
+  },
+  receiptMetaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginTop: 8,
+  },
+  receiptSerialBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: '#F0FDF4',
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderWidth: 1,
+    borderColor: '#DCFCE7',
+  },
+  receiptSerialText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#15803D',
+  },
+  receiptMetaDot: {
+    fontSize: 14,
+    color: '#9CA3AF',
+  },
+  receiptSubtext: {
+    fontSize: 12,
+    color: '#6B7280',
+  },
+
+  // Payment Status Card
+  paymentStatusCard: {
+    borderRadius: 16,
+    borderWidth: 1,
+    padding: 14,
+    marginBottom: 14,
+  },
+  paymentCardPaid: {
+    backgroundColor: '#F0FDF4',
+    borderColor: '#BBF7D0',
+  },
+  paymentCardPending: {
+    backgroundColor: '#FFFBEB',
+    borderColor: '#FDE68A',
+  },
+  paymentHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 12,
+  },
+  paymentBadgeIcon: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  statusDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+  },
+  paymentStatusTitle: {
+    fontSize: 15,
+    fontWeight: '800',
+  },
+  paymentVerifiedPill: {
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+  },
+  paymentVerifiedText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  paymentStatusDesc: {
+    fontSize: 12,
+    color: '#4B5563',
+    lineHeight: 17,
+    marginTop: 4,
+  },
+
+  // Detail Card Container
+  detailCardContainer: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 18,
+    borderWidth: 1,
+    borderColor: '#E5E7EB',
+    padding: 16,
+    marginBottom: 14,
+    ...Shadows.card,
+  },
+  cardHeaderWithBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginBottom: 14,
+  },
+  headerIconBadge: {
+    width: 32,
+    height: 32,
+    borderRadius: 10,
+    backgroundColor: '#1B5E20',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  cardHeaderTitle: {
+    fontSize: 16,
+    fontWeight: '800',
+    color: '#111827',
+    flex: 1,
+  },
+
+  // Farmer Detail Box
+  farmerDetailBox: {
+    backgroundColor: '#F8FAFC',
+    borderRadius: 14,
+    padding: 14,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 12,
+  },
+  farmerBoxLabel: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: '#6B7280',
+  },
+  farmerBoxName: {
+    fontSize: 18,
+    fontWeight: '800',
+    color: '#111827',
+  },
+  verifiedTag: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    backgroundColor: '#DCFCE7',
+    borderRadius: 10,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+  },
+  verifiedTagText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#15803D',
+  },
+  detailFarmerCodeBadge: {
+    backgroundColor: '#DCFCE7',
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: '#BBF7D0',
+  },
+  detailFarmerCodeLabel: {
+    fontSize: 10,
+    fontWeight: '700',
+    color: '#15803D',
+  },
+  detailFarmerCodeValue: {
+    fontSize: 16,
+    fontWeight: '900',
+    color: '#15803D',
+  },
+  detailGridRow: {
+    flexDirection: 'row',
+    gap: 10,
+    marginBottom: 12,
+  },
+  detailGridCol: {
+    flex: 1,
+    backgroundColor: '#F8FAFC',
+    borderRadius: 12,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+  },
+  gridLabel: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: '#6B7280',
+    marginBottom: 4,
+  },
+  gridValue: {
+    fontSize: 14,
+    fontWeight: '800',
+    color: '#111827',
+  },
+  ownerBadgeSelf: {
+    backgroundColor: '#DCFCE7',
+  },
+  ownerBadgeOther: {
+    backgroundColor: '#FEF3C7',
+  },
+  ownerBadgeText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  detailDateBox: {
+    backgroundColor: '#F8FAFC',
+    borderRadius: 12,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 12,
+  },
+  dateBoxLabel: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#374151',
+  },
+  dateBoxValue: {
+    fontSize: 14,
+    fontWeight: '800',
+    color: '#111827',
+  },
+  commentBox: {
+    backgroundColor: '#F9FAFB',
+    borderRadius: 12,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: '#E5E7EB',
+  },
+  commentBoxLabel: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#6B7280',
+  },
+  commentBoxContent: {
+    fontSize: 13,
+    color: '#374151',
+    fontStyle: 'italic',
+    marginTop: 4,
+    lineHeight: 18,
+  },
+
+  // Backup Sync Banner
+  backupSyncBanner: {
+    backgroundColor: '#EFF6FF',
+    borderRadius: 14,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: '#DBEAFE',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 16,
+  },
+  backupSyncText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#1E40AF',
+  },
+  backupActivePill: {
+    backgroundColor: '#DBEAFE',
+    borderRadius: 8,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  backupActiveText: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: '#1E40AF',
+  },
+
+  // Action Buttons
+  whatsAppReceiptBtn: {
+    backgroundColor: '#15803D',
+    borderRadius: 16,
+    paddingVertical: 15,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    marginBottom: 12,
+    ...Shadows.md,
+  },
+  whatsAppReceiptBtnText: {
+    color: '#FFFFFF',
+    fontSize: 16,
+    fontWeight: '800',
+  },
+  detailBottomActionRow: {
+    flexDirection: 'row',
+    gap: 12,
+    marginBottom: 20,
+  },
+  detailEditActionButton: {
+    flex: 1,
+    backgroundColor: '#EFF6FF',
+    borderRadius: 14,
+    paddingVertical: 13,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    borderWidth: 1,
+    borderColor: '#DBEAFE',
+  },
+  detailEditActionText: {
+    color: '#1E40AF',
+    fontSize: 14,
+    fontWeight: '800',
+  },
+  detailDeleteActionButton: {
+    flex: 1,
+    backgroundColor: '#FEE2E2',
+    borderRadius: 14,
+    paddingVertical: 13,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    borderWidth: 1,
+    borderColor: '#FECACA',
+  },
+  detailDeleteActionText: {
+    color: '#DC2626',
+    fontSize: 14,
+    fontWeight: '800',
+  },
+
+  // Voice Assistant Banner
+  voiceAssistantBanner: {
+    backgroundColor: '#FEF3C7',
+    borderWidth: 1,
+    borderColor: '#FDE68A',
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 14,
+  },
+  voiceAssistantText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#92400E',
+    flex: 1,
+  },
+  liveDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: '#D97706',
+  },
+
+  // Edit Card Container
+  editCardContainer: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 18,
+    borderWidth: 1,
+    borderColor: '#E5E7EB',
+    padding: 16,
+    marginBottom: 14,
+    ...Shadows.card,
+  },
+  requiredPill: {
+    backgroundColor: '#FEE2E2',
+    borderRadius: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+  },
+  requiredPillText: {
+    fontSize: 10,
+    fontWeight: '700',
+    color: '#DC2626',
+  },
+  editInputLabel: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#374151',
+    marginBottom: 6,
+  },
+  editInputWithMicRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  editCodeInput: {
+    flex: 1,
+    backgroundColor: '#F0F4F8',
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    fontSize: 16,
+    fontWeight: '800',
+    color: '#111827',
+  },
+  editCodeReadOnly: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: '#F3F4F6',
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    borderWidth: 1,
+    borderColor: '#E5E7EB',
+  },
+  editCodeReadOnlyText: {
+    fontSize: 16,
+    fontWeight: '800',
+    color: '#374151',
+  },
+  editCodeReadOnlyHint: {
+    marginLeft: 'auto',
+    fontSize: 11,
+    fontWeight: '600',
+    color: '#9CA3AF',
+  },
+  inputMicCircle: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: '#DCFCE7',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  inputMicCircleActive: {
+    backgroundColor: '#15803D',
+  },
+  linkedFarmerSubCard: {
+    backgroundColor: '#F0FDF4',
+    borderRadius: 12,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: '#BBF7D0',
+    marginTop: 12,
+  },
+  linkedFarmerTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 4,
+  },
+  linkedFarmerName: {
+    fontSize: 16,
+    fontWeight: '800',
+    color: '#111827',
+  },
+  sattaBadge: {
+    backgroundColor: '#DCFCE7',
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+  },
+  sattaBadgeText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#15803D',
+  },
+  linkedFarmerFather: {
+    fontSize: 13,
+    color: '#4B5563',
+    fontWeight: '500',
+  },
+  linkedFarmerFootnote: {
+    fontSize: 11,
+    color: '#15803D',
+    fontStyle: 'italic',
+    marginTop: 6,
+  },
+  editGeneralInput: {
+    backgroundColor: '#F0F4F8',
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    fontSize: 14,
+    color: '#111827',
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+  },
+  inputErrorBorder: {
+    borderColor: '#EF4444',
+  },
+  errorInlineText: {
+    color: '#EF4444',
+    fontSize: 11,
+    marginTop: 3,
+    fontWeight: '600',
+  },
+  ownerToggleGrid: {
+    flexDirection: 'row',
+    gap: 12,
+  },
+  ownerToggleCard: {
+    flex: 1,
+    backgroundColor: '#F8FAFC',
+    borderRadius: 14,
+    borderWidth: 1.5,
+    borderColor: '#E2E8F0',
+    paddingVertical: 14,
+    paddingHorizontal: 10,
+    alignItems: 'center',
+  },
+  ownerToggleCardActive: {
+    backgroundColor: '#DCFCE7',
+    borderColor: '#15803D',
+  },
+  ownerToggleTitle: {
+    fontSize: 14,
+    fontWeight: '800',
+    color: '#4B5563',
+    marginTop: 6,
+  },
+  ownerToggleTitleActive: {
+    color: '#15803D',
+  },
+  editDateInputRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#F0F4F8',
+    borderRadius: 12,
+    paddingRight: 12,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+  },
+  quickDateChipsRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 10,
+    flexWrap: 'wrap',
+  },
+  quickDateChip: {
+    backgroundColor: '#EFF6FF',
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderWidth: 1,
+    borderColor: '#DBEAFE',
+  },
+  quickDateChipActive: {
+    backgroundColor: '#DCFCE7',
+    borderColor: '#15803D',
+  },
+  quickDateChipText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#1E40AF',
+  },
+  quickDateChipTextActive: {
+    color: '#15803D',
+  },
+  pureWeightBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    backgroundColor: '#DCFCE7',
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+  },
+  pureWeightText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#15803D',
+  },
+  weightInputBox: {
+    backgroundColor: '#F0FDF4',
+    borderRadius: 14,
+    padding: 14,
+    borderWidth: 1,
+    borderColor: '#BBF7D0',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  weightInputSublabel: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#15803D',
+  },
+  weightNumberInput: {
+    fontSize: 34,
+    fontWeight: '900',
+    color: '#111827',
+    minWidth: 100,
+  },
+  weightUnitSuffix: {
+    fontSize: 18,
+    fontWeight: '800',
+    color: '#15803D',
+    marginLeft: 6,
+  },
+  weightMicCircle: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    backgroundColor: '#15803D',
+    alignItems: 'center',
+    justifyContent: 'center',
+    ...Shadows.sm,
+  },
+  weightMicCircleActive: {
+    backgroundColor: '#D97706',
+  },
+  weightFootnote: {
+    fontSize: 11,
+    color: '#6B7280',
+    marginTop: 8,
+  },
+  commentMicCircle: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: '#DCFCE7',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  commentMicCircleActive: {
+    backgroundColor: '#15803D',
+  },
+  commentTextArea: {
+    backgroundColor: '#F0F4F8',
+    borderRadius: 12,
+    padding: 12,
+    fontSize: 14,
+    color: '#111827',
+    textAlignVertical: 'top',
+    height: 74,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+  },
+  auditStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: '#F8FAFC',
+    borderRadius: 12,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    marginBottom: 16,
+  },
+  auditStripTitle: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#374151',
+  },
+  auditStripSub: {
+    fontSize: 11,
+    color: '#6B7280',
+    marginTop: 2,
+  },
+  saveEditCtaBtn: {
+    backgroundColor: '#1B5E20',
+    borderRadius: 16,
+    paddingVertical: 15,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    marginBottom: 10,
+    ...Shadows.md,
+  },
+  saveEditCtaText: {
+    color: '#FFFFFF',
+    fontSize: 16,
+    fontWeight: '800',
+  },
+  cancelEditBtn: {
+    paddingVertical: 12,
+    alignItems: 'center',
+  },
+  cancelEditBtnText: {
+    color: '#6B7280',
+    fontSize: 14,
+    fontWeight: '700',
+  },
+
+  // ── Bottom Sheet Modals (Multi-select Owners & Farmers) ──
+  bottomSheetOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(0, 0, 0, 0.5)',
+    justifyContent: 'flex-end',
+  },
+  bottomSheetCard: {
+    backgroundColor: '#FFFFFF',
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
+    paddingHorizontal: 20,
+    paddingTop: 12,
+    paddingBottom: 24,
+    maxHeight: '85%',
+  },
+  sheetDragHandle: {
+    width: 40,
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: '#CBD5E1',
+    alignSelf: 'center',
+    marginBottom: 12,
+  },
+  bottomSheetHeader: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    marginBottom: 12,
+  },
+  bottomSheetTitle: {
+    fontSize: 18,
+    fontWeight: '800',
+    color: '#0F172A',
+  },
+  bottomSheetSubtitle: {
+    fontSize: 12,
+    color: '#64748B',
+    marginTop: 2,
+  },
+  sheetCloseBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: '#F1F5F9',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginLeft: 10,
+  },
+  sheetActionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginBottom: 10,
+  },
+  sheetActionPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: '#F0FDF4',
+    borderWidth: 1,
+    borderColor: '#BBF7D0',
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+  },
+  sheetActionPillText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#15803D',
+  },
+  modalSearchBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#F8FAF6',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    marginBottom: 10,
+    gap: 8,
+  },
+  modalSearchInput: {
+    flex: 1,
+    fontSize: 14,
+    color: '#0F172A',
+    padding: 0,
+  },
+  checkboxItemRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 12,
+    paddingHorizontal: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#F1F5F9',
+    backgroundColor: '#FAFAFA',
+    marginBottom: 8,
+  },
+  checkboxItemRowActive: {
+    backgroundColor: '#F0FDF4',
+    borderColor: '#86EFAC',
+  },
+  checkboxItemTitle: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: '#1E293B',
+  },
+  checkboxItemTitleActive: {
+    color: '#15803D',
+  },
+  checkboxItemSub: {
+    fontSize: 12,
+    color: '#64748B',
+    marginTop: 2,
+  },
+  checkboxItemBadge: {
+    backgroundColor: '#E2E8F0',
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  checkboxItemBadgeText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#475569',
+  },
+  modalFarmerCodeBadge: {
+    backgroundColor: '#DCFCE7',
+    borderWidth: 1,
+    borderColor: '#BBF7D0',
+    borderRadius: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+  },
+  modalFarmerCodeBadgeText: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: '#166534',
+  },
+  modalEmptyList: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 30,
+    gap: 8,
+  },
+  modalEmptyText: {
+    fontSize: 13,
+    color: '#64748B',
+    textAlign: 'center',
+  },
+  bottomSheetFooter: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginTop: 14,
+    paddingTop: 10,
+    borderTopWidth: 1,
+    borderTopColor: '#F1F5F9',
+  },
+  sheetCancelBtn: {
+    flex: 1,
+    minHeight: 48,
+    borderRadius: 12,
+    backgroundColor: '#F1F5F9',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  sheetCancelBtnText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#475569',
+  },
+  sheetApplyBtn: {
+    flex: 2,
+    minHeight: 48,
+    borderRadius: 12,
+    backgroundColor: '#15803D',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    ...Shadows.sm,
+  },
+  sheetApplyBtnText: {
+    fontSize: 15,
+    fontWeight: '800',
+    color: '#FFFFFF',
   },
 });

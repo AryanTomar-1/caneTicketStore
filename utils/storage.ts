@@ -1,6 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { getSelectedSeason, getCurrentStartYear, makeSeasonId, getAllSeasons } from './season';
-import { Ticket, TicketInput, Season, RecentFarmer, MillPaymentSettings, BackupPayload } from '../types';
+import { Ticket, TicketInput, Season, RecentFarmer, MillPaymentSettings, BackupPayload, FarmerProfile } from '../types';
 
 // ─── Storage keys ─────────────────────────────────────────────────────────────
 
@@ -8,6 +8,8 @@ const seasonKey = (seasonId: string) => `cane_tickets_${seasonId}`;
 const RECENT_FARMERS_KEY = 'cane_recent_farmers';
 const millPaymentKey = (seasonId: string) => `cane_mill_payment_${seasonId}`;
 const caneRateKey = (seasonId: string) => `cane_rate_${seasonId}`;
+const FARMER_PROFILE_KEY = '@farmer_profile';
+const LAST_LOCAL_BACKUP_KEY = '@last_local_backup_filename';
 
 // ─── ID generator ─────────────────────────────────────────────────────────────
 
@@ -402,5 +404,49 @@ export const cleanupOldSeasons = async (): Promise<void> => {
     }
   } catch (err) {
     console.error('Cleanup error:', err);
+  }
+};
+
+// ─── Farmer Profile Helpers ──────────────────────────────────────────────────
+
+export const getFarmerProfile = async (): Promise<FarmerProfile> => {
+  try {
+    const raw = await AsyncStorage.getItem(FARMER_PROFILE_KEY);
+    if (raw) return JSON.parse(raw);
+  } catch {
+    /* silent */
+  }
+
+  return {
+    name: '',
+    fatherName: '',
+    farmer_code: '',
+  };
+};
+
+export const saveFarmerProfile = async (profile: FarmerProfile): Promise<void> => {
+  try {
+    await AsyncStorage.setItem(FARMER_PROFILE_KEY, JSON.stringify(profile));
+  } catch {
+    /* silent */
+  }
+};
+
+// ─── Local Backup Helpers ────────────────────────────────────────────────────
+
+export const getLastLocalBackupFilename = async (): Promise<string> => {
+  try {
+    const val = await AsyncStorage.getItem(LAST_LOCAL_BACKUP_KEY);
+    return val || 'SmartKissan_Backup_Recent.json';
+  } catch {
+    return 'SmartKissan_Backup_Recent.json';
+  }
+};
+
+export const setLastLocalBackupFilename = async (filename: string): Promise<void> => {
+  try {
+    await AsyncStorage.setItem(LAST_LOCAL_BACKUP_KEY, filename);
+  } catch {
+    /* silent */
   }
 };

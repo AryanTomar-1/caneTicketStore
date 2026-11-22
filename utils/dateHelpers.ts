@@ -132,15 +132,17 @@ export const validateFilterDate = (filter: string): DateFilterValidation => {
     const p0 = parseInt(parts[0], 10);
     const p1 = parseInt(parts[1], 10);
 
-    // If second part is 4 digits -> MM/YYYY (e.g. 03/2026)
-    if (parts[1].length === 4) {
+    // If second part is 4 digits or year-like (>=20) with valid month -> MM/YYYY (e.g. 11/2026 or 11/26)
+    const isYearSecond = parts[1].length === 4 || (p1 >= 20 && p0 >= 1 && p0 <= 12);
+    if (isYearSecond) {
       if (isNaN(p0) || p0 < 1 || p0 > 12) {
         return { isValid: false, error: 'अमान्य महीना (महीना 1 से 12 के बीच होना चाहिए)' };
       }
-      if (isNaN(p1) || p1 < 1900 || p1 > 2100) {
+      const fullYear = parts[1].length === 4 ? p1 : p1 + 2000;
+      if (isNaN(fullYear) || fullYear < 1900 || fullYear > 2100) {
         return { isValid: false, error: 'अमान्य साल (उदा. 2024 - 2030)' };
       }
-      return { isValid: true, hint: `${HINDI_MONTHS[p0]} ${p1} की सभी पर्चियां` };
+      return { isValid: true, hint: `${HINDI_MONTHS[p0]} ${fullYear} की सभी पर्चियां` };
     } else {
       // DD/MM (e.g. 01/12)
       if (isNaN(p0) || p0 < 1 || p0 > 31) {
@@ -163,7 +165,8 @@ export const validateFilterDate = (filter: string): DateFilterValidation => {
   if (parts.length === 3) {
     const d = parseInt(parts[0], 10);
     const m = parseInt(parts[1], 10);
-    const y = parseInt(parts[2], 10);
+    let y = parseInt(parts[2], 10);
+    if (y < 100) y += 2000;
 
     if (isNaN(d) || d < 1 || d > 31) {
       return { isValid: false, error: 'अमान्य दिन (दिन 1 से 31 के बीच होना चाहिए)' };
@@ -171,8 +174,8 @@ export const validateFilterDate = (filter: string): DateFilterValidation => {
     if (isNaN(m) || m < 1 || m > 12) {
       return { isValid: false, error: 'अमान्य महीना (महीना 1 से 12 के बीच होना चाहिए)' };
     }
-    if (isNaN(y) || parts[2].length !== 4 || y < 1900 || y > 2100) {
-      return { isValid: false, error: 'अमान्य साल (4 अंकों का साल, उदा. 2025)' };
+    if (isNaN(y) || y < 1900 || y > 2100) {
+      return { isValid: false, error: 'अमान्य साल (उदा. 2025)' };
     }
     const maxDays = new Date(y, m, 0).getDate();
     if (d > maxDays) {
@@ -187,11 +190,11 @@ export const validateFilterDate = (filter: string): DateFilterValidation => {
 /**
  * Matches a ticket date (DD/MM/YYYY) against the validated filter string.
  * Supports:
- * - "03/2026" or "3/2026" -> matches all records in March 2026
+ * - "11/2026" or "11/26" -> matches all records in November 2026
  * - "01/12" or "1/12" -> matches all records on 1st December
  * - "15/03/2026" -> matches exact date
- * - "2026" -> matches all records in year 2026
- * - "15" -> matches all records on the 15th
+ * - "2025" or "2026" -> matches all records in that year
+ * - "1" or "12" -> matches all records on that day of month (e.g. 1st or 12th)
  */
 export const matchFilterDate = (ticketDate: string, filter: string): boolean => {
   if (!ticketDate || !filter) return true;
@@ -210,27 +213,31 @@ export const matchFilterDate = (ticketDate: string, filter: string): boolean => 
   if (parts.length === 3) {
     const d = parseInt(parts[0], 10);
     const m = parseInt(parts[1], 10);
-    const y = parseInt(parts[2], 10);
-    return tD === d && tM === m && tY === y;
+    let y = parseInt(parts[2], 10);
+    if (y < 100) y += 2000;
+    return tD === d && tM === m && (tY === y || tYStr.endsWith(parts[2]));
   }
 
   if (parts.length === 2) {
     const p0 = parseInt(parts[0], 10);
     const p1 = parseInt(parts[1], 10);
-    // If second part is 4 digits -> MM/YYYY
-    if (parts[1].length === 4) {
-      return tM === p0 && tY === p1;
+    // If second part is year (e.g. 4 digits like 2026 or >=20 when p0 <= 12) -> MM/YYYY
+    if (parts[1].length === 4 || (p1 >= 20 && p0 <= 12)) {
+      const yearToMatch = parts[1].length === 4 ? p1 : p1 + 2000;
+      return tM === p0 && (tY === yearToMatch || tYStr.endsWith(parts[1]));
     }
     // Else DD/MM
     return tD === p0 && tM === p1;
   }
 
   if (parts.length === 1) {
+    // 4 digits -> year (e.g. 2025)
     if (f.length === 4) {
       return tY === parseInt(f, 10);
     }
+    // 1 or 2 digits -> day of month (e.g. 1, 12)
     const d = parseInt(f, 10);
-    if (!isNaN(d)) {
+    if (!isNaN(d) && d >= 1 && d <= 31) {
       return tD === d;
     }
   }
