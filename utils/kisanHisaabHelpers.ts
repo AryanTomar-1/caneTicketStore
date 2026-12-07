@@ -1,32 +1,47 @@
 // ─── utils/kisanHisaabHelpers.ts ─────────────────────────────────────────────
 // Farmer-to-Farmer "किसान हिसाब" calculation engine for Smart Kissan.
-// Implements core give/receive calculations based on:
-//  - Current user's Kisan Code & Name from FarmerProfile
-//  - Parchi farmer's Kisan Code vs User's Kisan Code
-//  - Cane ownership selection ('मेरा गन्ना' vs another farmer's name)
-//  - Season-specific cane rate (₹/Quintal)
+// Step 6: Centralized Farmer Management & UUID-based Grouping.
+//
+// ACCOUNTING RULES:
+//  1. My parchi + another farmer's cane = I owe that farmer (देय / give).
+//  2. Another farmer's parchi + my cane = That farmer owes me (लेय / receive).
+//  3. My parchi + my cane = Ignore.
+//  4. Another farmer's parchi + another farmer's cane = Ignore in my personal Kisan Hisaab.
+//
+// GROUPING & IDENTITY RULES:
+//  - Balances are grouped by Farmer UUID (never by farmer name or code alone).
+//  - Two farmers with the same name have separate balances if they have different UUIDs.
+//  - Farmer code is treated as an attribute, NOT an identity.
+//  - Legacy/unresolved historical tickets without a UUID are preserved under legacy keys
+//    marked with `isUnresolved: true` to prevent data loss or double counting.
 
-import { Ticket, FarmerProfile } from '../types';
+import { Ticket, FarmerProfile, Farmer, FarmerIdentityStatus } from '../types';
 import { MERA_GANNA } from './analyticsHelpers';
 
 export interface FarmerHisaabItem {
-  key: string;              // Unique identifier (e.g. "code:K002" or "name:श्याम")
-  name: string;             // Display name of the other farmer
-  farmer_code: string;      // Kisan Code of the other farmer (if available)
-  fatherName?: string;      // Father's name if available
-  giveQuintals: number;     // Weight (Q) current user must give to this farmer
-  giveAmount: number;       // Amount (₹) current user must give to this farmer
-  receiveQuintals: number;  // Weight (Q) current user must receive from this farmer
-  receiveAmount: number;    // Amount (₹) current user must receive from this farmer
-  netQuintals: number;      // receiveQuintals - giveQuintals
-  netAmount: number;        // receiveAmount - giveAmount
+  key: string;                          // Unique group key (e.g. "uuid:<farmerId>" or "legacy:caneOwner:<name>")
+  farmerId?: string;                    // Central Farmer UUID (if associated)
+  name: string;                         // Display name of the other farmer
+  farmer_code: string;                  // Kisan Code (display attribute only, NOT identity)
+  fatherName?: string;                  // Father's name if available
+  village?: string;                     // Village if available
+  identityStatus?: FarmerIdentityStatus;// 'verified' | 'incomplete' | 'provisional'
+  isUnresolved?: boolean;               // True if awaiting farmer UUID association/verification
+  giveQuintals: number;                 // Weight (Q) current user must give to this farmer
+  giveAmount: number;                   // Amount (₹) current user must give to this farmer
+  receiveQuintals: number;              // Weight (Q) current user must receive from this farmer
+  receiveAmount: number;                // Amount (₹) current user must receive from this farmer
+  netQuintals: number;                  // receiveQuintals - giveQuintals
+  netAmount: number;                    // receiveAmount - giveAmount
   status: 'receive' | 'give' | 'settled'; // 'receive' (लेना है) | 'give' (देना है) | 'settled' (हिसाब बराबर)
-  giveSlipsCount: number;   // Number of give slips
-  receiveSlipsCount: number;// Number of receive slips
+  giveSlipsCount: number;               // Number of give slips
+  receiveSlipsCount: number;            // Number of receive slips
+  ticketIds: string[];                  // Associated ticket IDs for drill-down and verification
 }
 
 export interface KisanHisaabResult {
   hasProfile: boolean;
+  userKisanId?: string;
   userKisanCode: string;
   userKisanName: string;
   totalGiveQuintals: number;
@@ -36,6 +51,7 @@ export interface KisanHisaabResult {
   overallNetQuintals: number;
   overallNetAmount: number;
   overallStatus: 'receive' | 'give' | 'settled';
+  unresolvedCount: number;              // Number of farmer balances awaiting verification
   farmers: FarmerHisaabItem[];
 }
 
@@ -50,7 +66,8 @@ export interface CalculateKisanHisaabOptions {
   profile: FarmerProfile | null;
   seasonRate?: number;
   ratesBySeason?: Record<string, number>;
-  allKnownFarmers?: KnownFarmerRef[];
+  allFarmers?: Farmer[];                // Central Directory farmers for O(1) UUID lookup
+  allKnownFarmers?: KnownFarmerRef[];   // Backward compatibility
 }
 
 /** Normalize strings for safe, case-insensitive comparison */
@@ -74,40 +91,39 @@ export const round2 = (val: number): number => {
 /**
  * Core calculation logic for Kisan Hisaab:
  *
- * Rule A (देना है):
- *  - Parchi farmer's Kisan Code matches user's Kisan Code.
- *  - Cane owner is another farmer (NOT "मेरा गन्ना").
- *  -> Current user must give money to that cane owner.
+ * Rule 1 (देना है - Give):
+ *  - My parchi (parchiFarmerId === userFarmerId) + another farmer's cane (caneOwnerFarmerId !== userFarmerId && !isSelfCane)
+ *  -> Current user owes that cane owner.
  *
- * Rule B (लेना है):
- *  - Parchi farmer's Kisan Code does NOT match user's Kisan Code.
- *  - Cane owner is "मेरा गन्ना".
- *  -> Current user must receive money from that parchi farmer.
+ * Rule 2 (लेना है - Receive):
+ *  - Another farmer's parchi (parchiFarmerId !== userFarmerId) + my cane (caneOwnerFarmerId === userFarmerId || isSelfCane)
+ *  -> That parchi farmer owes current user.
  *
- * Rule C (Ignore):
- *  - Parchi farmer's Kisan Code matches user's Kisan Code AND cane owner is "मेरा गन्ना".
- *  -> Self cane on self parchi. Ignored.
+ * Rule 3 (Ignore):
+ *  - My parchi + my cane -> Personal cane on personal parchi. Ignored.
  *
- * Rule D (Ignore):
- *  - Parchi farmer's Kisan Code does NOT match user's Kisan Code AND cane owner is another farmer.
- *  -> Other farmer's cane on other farmer's parchi. Ignored.
+ * Rule 4 (Ignore):
+ *  - Another farmer's parchi + another farmer's cane -> Ignored in personal Hisaab.
  */
 export const calculateKisanHisaab = ({
   tickets,
   profile,
   seasonRate = 0,
   ratesBySeason = {},
+  allFarmers = [],
   allKnownFarmers = [],
 }: CalculateKisanHisaabOptions): KisanHisaabResult => {
   const profileName = profile?.name?.trim() || '';
   const profileCode = profile?.farmer_code?.trim() || '';
+  const profileFarmerId = profile?.farmerId?.trim() || '';
 
-  // 1. Identity Check: Require both Kisan Name and Kisan Code
-  if (!profileName || !profileCode) {
+  // 1. Identity Check: Require profile
+  if (!profileName && !profileCode && !profileFarmerId) {
     return {
       hasProfile: false,
-      userKisanCode: profileCode,
-      userKisanName: profileName,
+      userKisanId: undefined,
+      userKisanCode: '',
+      userKisanName: '',
       totalGiveQuintals: 0,
       totalGiveAmount: 0,
       totalReceiveQuintals: 0,
@@ -115,6 +131,7 @@ export const calculateKisanHisaab = ({
       overallNetQuintals: 0,
       overallNetAmount: 0,
       overallStatus: 'settled',
+      unresolvedCount: 0,
       farmers: [],
     };
   }
@@ -122,146 +139,165 @@ export const calculateKisanHisaab = ({
   const userCodeNorm = normalizeStr(profileCode);
   const userNameNorm = normalizeStr(profileName);
 
-  // 2. Build index of known farmers for smart cross-referencing
-  const codeToFarmerMap = new Map<string, KnownFarmerRef>();
-  const nameToFarmerMap = new Map<string, KnownFarmerRef>();
-
-  // Add passed known farmers
-  allKnownFarmers.forEach(f => {
-    if (f.farmer_code) codeToFarmerMap.set(normalizeStr(f.farmer_code), f);
-    if (f.name) nameToFarmerMap.set(normalizeStr(f.name), f);
+  // 2. Index Central Directory farmers by UUID for O(1) resolution
+  const farmersById = new Map<string, Farmer>();
+  allFarmers.forEach(f => {
+    if (f.id) farmersById.set(f.id, f);
   });
 
-  // Also collect known farmers from tickets
-  tickets.forEach(t => {
-    const code = normalizeStr(t.farmer_code);
-    const name = normalizeStr(t.name);
-    if (code && !codeToFarmerMap.has(code)) {
-      const ref: KnownFarmerRef = {
-        farmer_code: t.farmer_code,
-        name: t.name,
-        fatherName: t.fatherName,
-      };
-      codeToFarmerMap.set(code, ref);
-      if (name && !nameToFarmerMap.has(name)) {
-        nameToFarmerMap.set(name, ref);
-      }
+  // Resolve App Owner's Farmer UUID
+  let userFarmerId = profileFarmerId;
+  if (!userFarmerId && allFarmers.length > 0) {
+    let match = profileCode
+      ? allFarmers.find(
+          f =>
+            f.farmerCode &&
+            normalizeStr(f.farmerCode) === userCodeNorm
+        )
+      : undefined;
+    if (!match && profileName) {
+      match = allFarmers.find(
+        f =>
+          normalizeStr(f.name) === userNameNorm &&
+          (!profile?.fatherName ||
+            normalizeStr(f.fatherName) === normalizeStr(profile.fatherName))
+      );
     }
-  });
-
-  // Helper to resolve canonical identity for a farmer by name or code
-  const resolveFarmerIdentity = (
-    codeCandidate?: string,
-    nameCandidate?: string
-  ): { code: string; name: string; fatherName?: string } => {
-    const cNorm = normalizeStr(codeCandidate);
-    const nNorm = normalizeStr(nameCandidate);
-
-    if (cNorm && codeToFarmerMap.has(cNorm)) {
-      const match = codeToFarmerMap.get(cNorm)!;
-      return {
-        code: match.farmer_code,
-        name: nameCandidate?.trim() || match.name,
-        fatherName: match.fatherName,
-      };
+    if (match) {
+      userFarmerId = match.id;
     }
+  }
 
-    if (nNorm && nameToFarmerMap.has(nNorm)) {
-      const match = nameToFarmerMap.get(nNorm)!;
-      return {
-        code: match.farmer_code || codeCandidate?.trim() || '',
-        name: match.name,
-        fatherName: match.fatherName,
-      };
-    }
-
-    return {
-      code: codeCandidate?.trim() || '',
-      name: nameCandidate?.trim() || codeCandidate?.trim() || 'अज्ञात किसान',
-    };
-  };
-
-  // 3. Temporary accumulator for farmer-wise transactions
+  // 3. Accumulator structure for farmer-wise transactions
   interface FarmerAccumulator {
+    key: string;
+    farmerId?: string;
     canonicalCode: string;
     canonicalName: string;
     fatherName?: string;
+    village?: string;
+    identityStatus?: FarmerIdentityStatus;
+    isUnresolved: boolean;
     giveQ: number;
     giveAmt: number;
     receiveQ: number;
     receiveAmt: number;
     giveSlips: number;
     receiveSlips: number;
+    ticketIds: string[];
   }
 
-  // Key can be normalized code (e.g. "code:k002") or normalized name ("name:श्याम")
+  // Map keyed strictly by "uuid:<farmerId>" or "legacy:<identifier>"
   const groupsMap = new Map<string, FarmerAccumulator>();
 
   const getOrCreateGroup = (
-    code: string,
-    name: string,
-    fatherName?: string
+    key: string,
+    farmerId?: string,
+    initialDetails?: {
+      name?: string;
+      code?: string;
+      fatherName?: string;
+      village?: string;
+      identityStatus?: FarmerIdentityStatus;
+      isUnresolved?: boolean;
+    }
   ): FarmerAccumulator => {
-    const codeNorm = normalizeStr(code);
-    const nameNorm = normalizeStr(name);
+    let group = groupsMap.get(key);
+    if (!group) {
+      // If we have a central farmer record, use its canonical details
+      const centralFarmer = farmerId ? farmersById.get(farmerId) : undefined;
 
-    // Prefer matching by code if available
-    let key = codeNorm ? `code:${codeNorm}` : `name:${nameNorm}`;
+      const name =
+        centralFarmer?.name ||
+        initialDetails?.name ||
+        'अज्ञात किसान';
+      const code =
+        centralFarmer?.farmerCode ||
+        initialDetails?.code ||
+        '';
+      const father =
+        centralFarmer?.fatherName ||
+        initialDetails?.fatherName;
+      const village =
+        centralFarmer?.village ||
+        initialDetails?.village;
+      const status =
+        centralFarmer?.identityStatus ||
+        initialDetails?.identityStatus ||
+        (farmerId ? 'provisional' : undefined);
+      const isUnresolved =
+        initialDetails?.isUnresolved !== undefined
+          ? initialDetails.isUnresolved
+          : !farmerId || status === 'provisional';
 
-    // If matching by name, check if a group with this name already exists under a code
-    if (!codeNorm && nameNorm) {
-      for (const [existingKey, acc] of groupsMap.entries()) {
-        if (normalizeStr(acc.canonicalName) === nameNorm) {
-          return acc;
-        }
-      }
-    }
-
-    // If code exists, check if any name-only group was created earlier for this name
-    if (codeNorm && nameNorm) {
-      const nameKey = `name:${nameNorm}`;
-      if (groupsMap.has(nameKey)) {
-        const oldAcc = groupsMap.get(nameKey)!;
-        groupsMap.delete(nameKey);
-        oldAcc.canonicalCode = code;
-        if (!oldAcc.canonicalName && name) oldAcc.canonicalName = name;
-        if (!oldAcc.fatherName && fatherName) oldAcc.fatherName = fatherName;
-        groupsMap.set(key, oldAcc);
-        return oldAcc;
-      }
-    }
-
-    if (!groupsMap.has(key)) {
-      groupsMap.set(key, {
+      group = {
+        key,
+        farmerId,
         canonicalCode: code,
         canonicalName: name,
-        fatherName,
+        fatherName: father,
+        village,
+        identityStatus: status,
+        isUnresolved,
         giveQ: 0,
         giveAmt: 0,
         receiveQ: 0,
         receiveAmt: 0,
         giveSlips: 0,
         receiveSlips: 0,
-      });
+        ticketIds: [],
+      };
+      groupsMap.set(key, group);
     }
 
-    const acc = groupsMap.get(key)!;
-    if (!acc.canonicalCode && code) acc.canonicalCode = code;
-    if (!acc.canonicalName && name) acc.canonicalName = name;
-    if (!acc.fatherName && fatherName) acc.fatherName = fatherName;
-    return acc;
+    // Refresh details if central record or initial details have more info
+    if (farmerId && !group.farmerId) group.farmerId = farmerId;
+    if (initialDetails?.name && (!group.canonicalName || group.canonicalName === 'अज्ञात किसान')) {
+      group.canonicalName = initialDetails.name;
+    }
+    if (initialDetails?.code && !group.canonicalCode) {
+      group.canonicalCode = initialDetails.code;
+    }
+    if (initialDetails?.fatherName && !group.fatherName) {
+      group.fatherName = initialDetails.fatherName;
+    }
+    if (initialDetails?.village && !group.village) {
+      group.village = initialDetails.village;
+    }
+
+    return group;
   };
 
-  // 4. Process all tickets
+  // 4. Process all tickets through Accounting Rules
   for (const t of tickets) {
+    const tParchiId = t.parchiFarmerId || t.farmerId;
+    const tCaneOwnerId = t.caneOwnerFarmerId;
     const tCodeNorm = normalizeStr(t.farmer_code);
+    const tNameNorm = normalizeStr(t.name);
     const caneOwnerRaw = (t.caneOwner || '').trim();
-    const isSelf = isSelfCane(caneOwnerRaw);
 
-    // Is this ticket's farmer the current user?
-    const isCurrentUserParchi = tCodeNorm === userCodeNorm;
+    // Check if cane belongs to current user
+    const hasSelfString = isSelfCane(caneOwnerRaw);
+    const isMyCaneUuid = Boolean(
+      userFarmerId && tCaneOwnerId && tCaneOwnerId === userFarmerId
+    );
+    const isMyCaneLegacy = Boolean(
+      !tCaneOwnerId && userNameNorm && normalizeStr(caneOwnerRaw) === userNameNorm
+    );
+    const isMyCane = hasSelfString || isMyCaneUuid || isMyCaneLegacy;
 
-    // Weight and Rate
+    // Check if parchi belongs to current user
+    const isMyParchiUuid = Boolean(
+      userFarmerId && tParchiId && tParchiId === userFarmerId
+    );
+    const isMyParchiLegacy = Boolean(
+      !tParchiId &&
+        ((userCodeNorm && tCodeNorm === userCodeNorm) ||
+          (userNameNorm && tNameNorm === userNameNorm))
+    );
+    const isMyParchi = isMyParchiUuid || isMyParchiLegacy;
+
+    // Weight and Rate calculation
     const weight = Math.max(0, parseFloat(String(t.quantity)) || 0);
     const rate =
       t.seasonId && ratesBySeason[t.seasonId] !== undefined
@@ -269,41 +305,111 @@ export const calculateKisanHisaab = ({
         : seasonRate;
     const amount = weight * rate;
 
-    if (isCurrentUserParchi) {
-      if (isSelf) {
-        // Rule C: Own cane on own parchi -> IGNORE
-        continue;
+    // ── Rule 3: My parchi + My cane -> Ignore
+    if (isMyParchi && isMyCane) {
+      continue;
+    }
+
+    // ── Rule 4: Another farmer's parchi + Another farmer's cane -> Ignore in personal hisaab
+    if (!isMyParchi && !isMyCane) {
+      continue;
+    }
+
+    // ── Rule 1: My parchi + Another farmer's cane -> I owe (देना है / give)
+    if (isMyParchi && !isMyCane) {
+      let groupKey: string;
+      let targetFarmerId: string | undefined = undefined;
+      let initialDetails: {
+        name?: string;
+        code?: string;
+        fatherName?: string;
+        village?: string;
+        identityStatus?: FarmerIdentityStatus;
+        isUnresolved?: boolean;
+      } = {};
+
+      if (tCaneOwnerId) {
+        // Modern ticket linked to Central Farmer UUID
+        targetFarmerId = tCaneOwnerId;
+        groupKey = `uuid:${targetFarmerId}`;
+        const central = farmersById.get(targetFarmerId);
+        initialDetails = {
+          name: central?.name || caneOwnerRaw || 'अज्ञात किसान',
+          code: central?.farmerCode || '',
+          fatherName: central?.fatherName,
+          village: central?.village,
+          identityStatus: central?.identityStatus || 'provisional',
+          isUnresolved: central?.identityStatus === 'provisional',
+        };
       } else {
-        // Rule A: Current user's parchi has another farmer's cane
-        // -> Current user must GIVE money to that cane owner!
-        const resolved = resolveFarmerIdentity(undefined, caneOwnerRaw);
-        const group = getOrCreateGroup(resolved.code, resolved.name, resolved.fatherName);
-        group.giveQ += weight;
-        group.giveAmt += amount;
-        group.giveSlips += 1;
+        // Legacy / unresolved historical ticket without caneOwnerFarmerId
+        groupKey = `legacy:caneOwner:${normalizeStr(caneOwnerRaw) || 'unknown'}`;
+        initialDetails = {
+          name: caneOwnerRaw || 'अज्ञात किसान',
+          code: '',
+          isUnresolved: true,
+        };
       }
-    } else {
-      if (isSelf) {
-        // Rule B: Other farmer's parchi has current user's cane ("मेरा गन्ना")
-        // -> Current user must RECEIVE money from that parchi farmer!
-        const resolved = resolveFarmerIdentity(t.farmer_code, t.name);
-        const group = getOrCreateGroup(
-          resolved.code || t.farmer_code,
-          resolved.name || t.name,
-          resolved.fatherName || t.fatherName
-        );
-        group.receiveQ += weight;
-        group.receiveAmt += amount;
-        group.receiveSlips += 1;
+
+      const group = getOrCreateGroup(groupKey, targetFarmerId, initialDetails);
+      group.giveQ += weight;
+      group.giveAmt += amount;
+      group.giveSlips += 1;
+      group.ticketIds.push(t.id);
+      continue;
+    }
+
+    // ── Rule 2: Another farmer's parchi + My cane -> That farmer owes me (लेना है / receive)
+    if (!isMyParchi && isMyCane) {
+      let groupKey: string;
+      let targetFarmerId: string | undefined = undefined;
+      let initialDetails: {
+        name?: string;
+        code?: string;
+        fatherName?: string;
+        village?: string;
+        identityStatus?: FarmerIdentityStatus;
+        isUnresolved?: boolean;
+      } = {};
+
+      if (tParchiId) {
+        // Modern ticket linked to Central Farmer UUID
+        targetFarmerId = tParchiId;
+        groupKey = `uuid:${targetFarmerId}`;
+        const central = farmersById.get(targetFarmerId);
+        initialDetails = {
+          name: central?.name || t.name || 'अज्ञात किसान',
+          code: central?.farmerCode || t.farmer_code || '',
+          fatherName: central?.fatherName || t.fatherName,
+          village: central?.village,
+          identityStatus: central?.identityStatus || 'provisional',
+          isUnresolved: central?.identityStatus === 'provisional',
+        };
       } else {
-        // Rule D: Other farmer's cane on other farmer's parchi -> IGNORE
-        continue;
+        // Legacy / unresolved historical ticket without parchiFarmerId
+        groupKey = tCodeNorm
+          ? `legacy:code:${tCodeNorm}`
+          : `legacy:name:${tNameNorm || 'unknown'}`;
+        initialDetails = {
+          name: t.name || 'अज्ञात किसान',
+          code: t.farmer_code || '',
+          fatherName: t.fatherName,
+          isUnresolved: true,
+        };
       }
+
+      const group = getOrCreateGroup(groupKey, targetFarmerId, initialDetails);
+      group.receiveQ += weight;
+      group.receiveAmt += amount;
+      group.receiveSlips += 1;
+      group.ticketIds.push(t.id);
+      continue;
     }
   }
 
   // 5. Convert accumulated groups to FarmerHisaabItem list
   const farmers: FarmerHisaabItem[] = [];
+  let unresolvedCount = 0;
 
   for (const [key, acc] of groupsMap.entries()) {
     const giveQuintals = round2(acc.giveQ);
@@ -311,8 +417,13 @@ export const calculateKisanHisaab = ({
     const receiveQuintals = round2(acc.receiveQ);
     const receiveAmount = Math.round(acc.receiveAmt);
 
-    // Only include if there is at least one transaction
-    if (giveQuintals === 0 && receiveQuintals === 0 && acc.giveSlips === 0 && acc.receiveSlips === 0) {
+    // Skip groups with 0 transactions
+    if (
+      giveQuintals === 0 &&
+      receiveQuintals === 0 &&
+      acc.giveSlips === 0 &&
+      acc.receiveSlips === 0
+    ) {
       continue;
     }
 
@@ -328,11 +439,19 @@ export const calculateKisanHisaab = ({
       status = 'settled';
     }
 
+    if (acc.isUnresolved) {
+      unresolvedCount++;
+    }
+
     farmers.push({
       key,
+      farmerId: acc.farmerId,
       name: acc.canonicalName || 'अज्ञात किसान',
       farmer_code: acc.canonicalCode || '',
       fatherName: acc.fatherName,
+      village: acc.village,
+      identityStatus: acc.identityStatus,
+      isUnresolved: acc.isUnresolved,
       giveQuintals,
       giveAmount,
       receiveQuintals,
@@ -342,10 +461,11 @@ export const calculateKisanHisaab = ({
       status,
       giveSlipsCount: acc.giveSlips,
       receiveSlipsCount: acc.receiveSlips,
+      ticketIds: acc.ticketIds,
     });
   }
 
-  // Sort: Farmers with highest net amount magnitude first
+  // Sort: Highest net financial magnitude first
   farmers.sort((a, b) => {
     const absA = Math.abs(a.netAmount) || Math.abs(a.netQuintals);
     const absB = Math.abs(b.netAmount) || Math.abs(b.netQuintals);
@@ -384,6 +504,7 @@ export const calculateKisanHisaab = ({
 
   return {
     hasProfile: true,
+    userKisanId: userFarmerId || undefined,
     userKisanCode: profileCode,
     userKisanName: profileName,
     totalGiveQuintals,
@@ -393,6 +514,7 @@ export const calculateKisanHisaab = ({
     overallNetQuintals,
     overallNetAmount,
     overallStatus,
+    unresolvedCount,
     farmers,
   };
 };

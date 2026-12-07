@@ -9,7 +9,6 @@ import {
   Alert,
   ActivityIndicator,
   StatusBar,
-  Image,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
@@ -35,6 +34,7 @@ import { sanitizeRate } from '../utils/inputSanitizers';
 import { Ticket } from '../types';
 import SeasonSelector from '../components/SeasonSelector';
 import ProfileSidebar from '../components/ProfileSidebar';
+import { VoiceMicButton, parseVoiceDate, parseVoiceNumber } from '../components/VoiceMicButton';
 import { Shadows } from '../constants/theme';
 
 export default function RatePaymentSettingsScreen(): React.ReactElement {
@@ -262,15 +262,6 @@ export default function RatePaymentSettingsScreen(): React.ReactElement {
             {/* Change Season Button */}
             <SeasonSelector variant="pill" iconName="calendar-outline" />
           </View>
-
-          {/* Sugarcane Farm Image Banner */}
-          <View style={styles.farmBannerWrapper}>
-            <Image
-              source={require('../assets/images/sugarcane_banner.jpg')}
-              style={styles.farmBannerImage}
-              resizeMode="cover"
-            />
-          </View>
         </View>
 
         {loading ? (
@@ -317,6 +308,17 @@ export default function RatePaymentSettingsScreen(): React.ReactElement {
                       keyboardType="decimal-pad"
                       placeholder="370"
                       placeholderTextColor="#9CA3AF"
+                    />
+                    <VoiceMicButton
+                      variant="compact"
+                      style={{ marginLeft: 6 }}
+                      onResult={t => {
+                        const num = parseVoiceNumber(t);
+                        if (num) {
+                          setValidationErrors(p => ({ ...p, rate: '' }));
+                          setRateInput(sanitizeRate(num));
+                        }
+                      }}
                     />
                   </View>
 
@@ -389,6 +391,17 @@ export default function RatePaymentSettingsScreen(): React.ReactElement {
                     maxLength={10}
                   />
                 </View>
+                <VoiceMicButton
+                  variant="compact"
+                  style={{ marginRight: 6 }}
+                  onResult={t => {
+                    const parsed = parseVoiceDate(t);
+                    if (parsed) {
+                      setValidationErrors(p => ({ ...p, cutoff: '' }));
+                      setCutoffInput(parsed);
+                    }
+                  }}
+                />
                 <TouchableOpacity
                   style={styles.calendarMiniBtn}
                   onPress={() => setCutoffInput(todayFormatted())}

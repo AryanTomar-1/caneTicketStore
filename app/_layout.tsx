@@ -8,6 +8,10 @@ WebBrowser.maybeCompleteAuthSession();
 import { SeasonProvider } from '../context/SeasonContext';
 import { BackupProvider, useBackup } from '../context/BackupContext';
 import { cleanupOldSeasons } from '../utils/storage';
+import { migrateHistoricalFarmerRecords } from '../utils/migration';
+import { reconcileFarmerIdentityStatuses } from '../utils/farmerStorage';
+import { trySyncNow } from '../backup/SyncManager';
+import { addToSyncQueue } from '../backup/BackupStorage';
 import { useEffect, useState } from 'react';
 import {
   View,
@@ -263,6 +267,26 @@ function AppWithSetupGate() {
 
   useEffect(() => {
     cleanupOldSeasons();
+    migrateHistoricalFarmerRecords()
+      .then(async result => {
+        await reconcileFarmerIdentityStatuses().catch(() => {});
+        if (result && !result.alreadyMigrated && result.success) {
+          console.log('[MIGRATION] Migration succeeded, queueing and triggering auto-backup to Google Drive...');
+          try {
+            await addToSyncQueue({
+              id: 'migration_v2_sync',
+              seasonId: 'global',
+              operation: 'upsert',
+            });
+            await trySyncNow(true);
+          } catch (syncErr) {
+            console.warn('[MIGRATION] Auto-sync after migration warning:', syncErr);
+          }
+        }
+      })
+      .catch(err => {
+        console.warn('[MIGRATION] Background migration warning:', err);
+      });
   }, []);
 
   useEffect(() => {
@@ -303,6 +327,8 @@ function AppWithSetupGate() {
           <Stack.Screen name="rate-payment-settings" options={{ headerShown: false }} />
           <Stack.Screen name="session-settings" options={{ headerShown: false }} />
           <Stack.Screen name="profile" options={{ headerShown: false }} />
+          <Stack.Screen name="farmers" options={{ headerShown: false }} />
+          <Stack.Screen name="farmer-detail" options={{ headerShown: false }} />
         </Stack>
       )}
 

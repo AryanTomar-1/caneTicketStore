@@ -27,10 +27,36 @@ import ProfileSidebar from '../components/ProfileSidebar';
 import { useSeason } from '../context/SeasonContext';
 import { useBackup } from '../context/BackupContext';
 import { useKeyboard } from '../hooks/useKeyboard';
-import { FormData, RecentFarmer, Ticket } from '../types';
+import { FormData, RecentFarmer, Ticket, Farmer } from '../types';
 import { formatDateInput, isValidDate, todayFormatted, yesterdayFormatted } from '../utils/dateHelpers';
 import { sanitizeComment, sanitizeFarmerCode, sanitizeName, sanitizeQuantity } from '../utils/inputSanitizers';
-import { checkDuplicate, getRecentFarmers, getTicketByFarmer_code, saveTicket } from '../utils/storage';
+import {
+  checkDuplicate,
+  getRecentFarmers,
+  getTicketByFarmer_code,
+  saveTicket,
+  getFarmerProfile,
+  saveFarmerProfile,
+} from '../utils/storage';
+import {
+  lookupFarmersForParchi,
+  associateFarmerCode,
+  getAllFarmers,
+  validateFarmerForParchiSave,
+} from '../utils/farmerStorage';
+import {
+  FarmerSelectionModal,
+  FarmerMismatchModal,
+  FarmerRegistrationModal,
+  CaneOwnerPickerModal,
+  FarmerNameSuggestionList,
+  IdentityStatusBadge,
+} from '../components/FarmerDirectoryModal';
+import {
+  VoiceMicButton,
+  isVoiceMicButtonActive,
+  parseVoiceDate,
+} from '../components/VoiceMicButton';
 import { Colors, Shadows } from '../constants/theme';
 
 export default function AddParchiScreen(): React.ReactElement {
@@ -62,11 +88,95 @@ export default function AddParchiScreen(): React.ReactElement {
   const [ownerNameInput, setOwnerNameInput] = useState('');
   const [recentFarmers, setRecentFarmers] = useState<RecentFarmer[]>([]);
 
-  // ── Lookup modal / state for found farmer ──────────────────────────────────
-  const [showFarmerModal, setShowFarmerModal] = useState(false);
-  const [foundPerson, setFoundPerson] = useState<{ name: string; fatherName: string } | null>(null);
-  const [isLookingUp, setIsLookingUp] = useState(false);
+  // ── Central Farmer Directory State ─────────────────────────────────────────
+  const [selectedFarmer, setSelectedFarmer] = useState<Farmer | null>(null);
+  const [matchingFarmers, setMatchingFarmers] = useState<Farmer[]>([]);
+  const [showSelectionModal, setShowSelectionModal] = useState<boolean>(false);
+
+  const [showMismatchModal, setShowMismatchModal] = useState<boolean>(false);
+  const [mismatchData, setMismatchData] = useState<{
+    enteredName: string;
+    enteredCode: string;
+    existingFarmer: Farmer;
+  } | null>(null);
+
+  const [showRegistrationModal, setShowRegistrationModal] = useState<boolean>(false);
+  const [registrationPrefill, setRegistrationPrefill] = useState<{
+    code?: string;
+    name?: string;
+    fatherName?: string;
+  }>({});
+  const [editingFarmer, setEditingFarmer] = useState<Farmer | null>(null);
+  const [editingFarmerErrors, setEditingFarmerErrors] = useState<{ [key: string]: string } | undefined>(undefined);
+
+  // Cane Owner Directory State
+  const [selectedCaneOwnerFarmer, setSelectedCaneOwnerFarmer] = useState<Farmer | null>(null);
+  const [showCaneOwnerPicker, setShowCaneOwnerPicker] = useState<boolean>(false);
+  const [showCaneOwnerRegModal, setShowCaneOwnerRegModal] = useState<boolean>(false);
+  const [editingCaneOwner, setEditingCaneOwner] = useState<Farmer | null>(null);
+  const [editingCaneOwnerErrors, setEditingCaneOwnerErrors] = useState<{ [key: string]: string } | undefined>(undefined);
+  const [loggedInUserFarmerId, setLoggedInUserFarmerId] = useState<string | null>(null);
+
+  const [isLookingUp, setIsLookingUp] = useState<boolean>(false);
   const [farmerNotFoundHint, setFarmerNotFoundHint] = useState<boolean>(false);
+  const [allDirectoryFarmers, setAllDirectoryFarmers] = useState<Farmer[]>([]);
+  const [showParchiNameSuggestions, setShowParchiNameSuggestions] = useState<boolean>(false);
+  const [showOwnerNameSuggestions, setShowOwnerNameSuggestions] = useState<boolean>(false);
+
+  // Refs for immediate clear-on-outside-tap / blur when user searches without selecting
+  const suppressParchiTouchRef = useRef(false);
+  const suppressOwnerTouchRef = useRef(false);
+  const selectedFarmerRef = useRef<Farmer | null>(null);
+  const selectedOwnerRef = useRef<Farmer | null>(null);
+  const showParchiSuggestionsRef = useRef(false);
+  const showOwnerSuggestionsRef = useRef(false);
+  const parchiNameRef = useRef('');
+  const ownerNameRef = useRef('');
+
+  selectedFarmerRef.current = selectedFarmer;
+  selectedOwnerRef.current = selectedCaneOwnerFarmer;
+  showParchiSuggestionsRef.current = showParchiNameSuggestions;
+  showOwnerSuggestionsRef.current = showOwnerNameSuggestions;
+  parchiNameRef.current = formData.name;
+  ownerNameRef.current = ownerNameInput;
+
+  const markParchiTouchInside = () => {
+    suppressParchiTouchRef.current = true;
+    setTimeout(() => {
+      suppressParchiTouchRef.current = false;
+    }, 280);
+  };
+
+  const markOwnerTouchInside = () => {
+    suppressOwnerTouchRef.current = true;
+    setTimeout(() => {
+      suppressOwnerTouchRef.current = false;
+    }, 280);
+  };
+
+  const clearUnselectedParchiInput = () => {
+    if (!selectedFarmerRef.current && parchiNameRef.current.trim()) {
+      setFormData(prev => ({ ...prev, name: '' }));
+    }
+    setShowParchiNameSuggestions(false);
+  };
+
+  const clearUnselectedOwnerInput = () => {
+    if (!selectedOwnerRef.current && ownerNameRef.current.trim()) {
+      setOwnerNameInput('');
+      setFormData(prev => ({ ...prev, caneOwner: '' }));
+    }
+    setShowOwnerNameSuggestions(false);
+  };
+
+  const handleScreenTouchStart = () => {
+    if (!suppressParchiTouchRef.current && showParchiSuggestionsRef.current && !selectedFarmerRef.current) {
+      clearUnselectedParchiInput();
+    }
+    if (!suppressOwnerTouchRef.current && showOwnerSuggestionsRef.current && !selectedOwnerRef.current) {
+      clearUnselectedOwnerInput();
+    }
+  };
 
   // ── Validation Errors ──────────────────────────────────────────────────────
   const [validationErrors, setValidationErrors] = useState<{
@@ -165,17 +275,55 @@ export default function AddParchiScreen(): React.ReactElement {
     });
   };
 
-  // ── Load recent farmers ────────────────────────────────────────────────────
+  // ── Load recent farmers & central directory ────────────────────────────────
   const loadRecentFarmers = async () => {
     const recent = await getRecentFarmers(6);
     setRecentFarmers(recent);
   };
 
+  const loadDirectoryFarmers = useCallback(async () => {
+    try {
+      const list = await getAllFarmers();
+      setAllDirectoryFarmers(list);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   useEffect(() => {
     if (isFocused) {
       loadRecentFarmers();
+      loadDirectoryFarmers();
     }
-  }, [isFocused]);
+  }, [isFocused, loadDirectoryFarmers]);
+
+  // ── Load Logged-in User Profile Farmer UUID ────────────────────────────────
+  useEffect(() => {
+    getFarmerProfile()
+      .then(async profile => {
+        if (profile.farmerId) {
+          setLoggedInUserFarmerId(profile.farmerId);
+        } else {
+          try {
+            const allF = await getAllFarmers();
+            let found = profile.farmer_code
+              ? allF.find(f => f.farmerCode && f.farmerCode.toLowerCase() === profile.farmer_code.toLowerCase())
+              : null;
+            if (!found && profile.name) {
+              found = allF.find(f => f.name.toLowerCase() === profile.name.toLowerCase());
+            }
+            if (found) {
+              profile.farmerId = found.id;
+              await saveFarmerProfile(profile);
+              setLoggedInUserFarmerId(found.id);
+            }
+          } catch {
+            // ignore
+          }
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   // ── Handle incoming route params ───────────────────────────────────────────
   useEffect(() => {
@@ -187,6 +335,18 @@ export default function AddParchiScreen(): React.ReactElement {
         fatherName: params.fatherName || prev.fatherName,
       }));
       setVoiceBannerMsg(`${params.name || 'किसान'} चुने गए। कृपया मात्रा दर्ज करें।`);
+      lookupFarmersForParchi({ farmerCode: params.farmer_code, name: params.name })
+        .then(matches => {
+          if (matches.length === 1) {
+            setSelectedFarmer(matches[0]);
+            setFormData(p => ({
+              ...p,
+              farmerId: matches[0].id,
+              parchiFarmerId: matches[0].id,
+            }));
+          }
+        })
+        .catch(() => {});
     }
   }, [params?.farmer_code, params?.name, params?.fatherName]);
 
@@ -202,7 +362,7 @@ export default function AddParchiScreen(): React.ReactElement {
   });
 
   useSpeechRecognitionEvent('result', event => {
-    if (!isFocused || mode !== 'single') return;
+    if (!isFocused || mode !== 'single' || isVoiceMicButtonActive()) return;
     const text = event.results[0]?.transcript ?? '';
     if (!text) return;
 
@@ -215,6 +375,7 @@ export default function AddParchiScreen(): React.ReactElement {
       const name = sanitizeName(text);
       setFormData(prev => ({ ...prev, name }));
       setValidationErrors(prev => ({ ...prev, name: undefined }));
+      setShowParchiNameSuggestions(Boolean(name.trim()));
       setVoiceBannerMsg(`किसान का नाम: ${name}`);
     } else if (activeVoiceTarget === 'fatherName') {
       const father = sanitizeName(text);
@@ -225,6 +386,7 @@ export default function AddParchiScreen(): React.ReactElement {
       const name = sanitizeName(text);
       setOwnerNameInput(name);
       setFormData(prev => ({ ...prev, caneOwner: name }));
+      setShowOwnerNameSuggestions(Boolean(name.trim()));
       setVoiceBannerMsg(`मालिक का नाम: ${name}`);
     } else if (activeVoiceTarget === 'comment') {
       const comment = sanitizeComment(text);
@@ -296,35 +458,45 @@ export default function AddParchiScreen(): React.ReactElement {
     }
   };
 
-  // ── Farmer lookup by code from history ─────────────────────────────────────
-  const findFarmer = async (farmer_code: string) => {
-    if (!farmer_code.trim()) {
+  // ── Farmer lookup from Central Directory ──────────────────────────────────
+  const findFarmer = async (farmer_code: string, currentName?: string) => {
+    const cleanCode = farmer_code.trim();
+    const nameToCheck = (currentName !== undefined ? currentName : formData.name).trim();
+
+    if (!cleanCode && !nameToCheck) {
       setFarmerNotFoundHint(false);
       return;
     }
     setIsLookingUp(true);
     setFarmerNotFoundHint(false);
     try {
-      const data: Ticket[] = await getTicketByFarmer_code(farmer_code.trim());
-      if (data && data.length > 0) {
-        const uniqueNames = [...new Set(data.map(t => t.name))];
-        if (uniqueNames.length === 1) {
-          const person = data.find(t => t.name === uniqueNames[0]);
-          if (person) {
-            setFoundPerson({ name: person.name, fatherName: person.fatherName });
-            setFormData(prev => ({
-              ...prev,
-              farmer_code: farmer_code.trim(),
-              name: person.name,
-              fatherName: person.fatherName,
-            }));
-            setValidationErrors(prev => ({ ...prev, farmer_code: undefined, name: undefined, fatherName: undefined }));
-            setShowFarmerModal(true);
-            speakText(`${person.name} मिले। क्या यह सही है?`);
-          }
+      const matches = await lookupFarmersForParchi({
+        farmerCode: cleanCode || undefined,
+        name: nameToCheck || undefined,
+      });
+
+      if (matches.length > 0) {
+        // D. Name / code mismatch check
+        const codeMatch = cleanCode
+          ? matches.find(f => f.farmerCode && f.farmerCode.toLowerCase() === cleanCode.toLowerCase())
+          : null;
+
+        if (codeMatch && nameToCheck && codeMatch.name.trim().toLowerCase() !== nameToCheck.toLowerCase()) {
+          setMismatchData({
+            enteredName: nameToCheck,
+            enteredCode: cleanCode,
+            existingFarmer: codeMatch,
+          });
+          setShowMismatchModal(true);
+          speakText(`कोड #${cleanCode} किसान ${codeMatch.name} के नाम है। कृपया विकल्प चुनें।`);
+          return;
         }
+
+        // A & C: Display matching farmers (Never automatically select the first result)
+        setMatchingFarmers(matches);
+        setShowSelectionModal(true);
+        speakText(`${matches.length} किसान मिले। कृपया सही किसान चुनें।`);
       } else {
-        // No farmer found with this code
         setFarmerNotFoundHint(true);
       }
     } catch {
@@ -334,19 +506,139 @@ export default function AddParchiScreen(): React.ReactElement {
     }
   };
 
-  // ── Apply recent farmer chip ───────────────────────────────────────────────
-  const applyRecentFarmer = (farmer: RecentFarmer) => {
+  // ── Select Farmer from Directory Modal ────────────────────────────────────
+  const handleSelectFarmer = async (farmer: Farmer) => {
+    setShowSelectionModal(false);
+    setShowParchiNameSuggestions(false);
+    let current = farmer;
+
+    // B. If selecting an existing farmer without a code, associate entered code
+    const enteredCode = formData.farmer_code.trim();
+    if (!current.farmerCode && enteredCode) {
+      try {
+        current = await associateFarmerCode(current.id, enteredCode);
+      } catch (e: any) {
+        Alert.alert('कोड जोड़ने में त्रुटि', e.message);
+      }
+    }
+
+    setSelectedFarmer(current);
     setFormData(prev => ({
       ...prev,
-      farmer_code: farmer.farmer_code,
-      name: farmer.name,
-      fatherName: farmer.fatherName,
+      farmer_code: current.farmerCode || enteredCode || prev.farmer_code,
+      farmerId: current.id,
+      parchiFarmerId: current.id,
+      name: current.name,
+      fatherName: current.fatherName || '',
     }));
-    setFarmerNotFoundHint(false);
     setValidationErrors(prev => ({ ...prev, farmer_code: undefined, name: undefined, fatherName: undefined }));
-    Haptics.selectionAsync();
-    setVoiceBannerMsg(`${farmer.name} चुने गए। अब वजन भरें।`);
-    setTimeout(() => speakText(`${farmer.name} चुने गए। कृपया मात्रा दर्ज करें।`), 200);
+    setFarmerNotFoundHint(false);
+    loadDirectoryFarmers();
+    await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    speakText(`${current.name} चुने गए।`);
+  };
+
+  // ── Mismatch Modal Handlers ───────────────────────────────────────────────
+  const handleMismatchSelectExisting = () => {
+    if (!mismatchData) return;
+    const { existingFarmer } = mismatchData;
+    setShowMismatchModal(false);
+    handleSelectFarmer(existingFarmer);
+  };
+
+  const handleMismatchUpdateExisting = () => {
+    if (!mismatchData) return;
+    const { existingFarmer } = mismatchData;
+    setShowMismatchModal(false);
+    setEditingFarmer(existingFarmer);
+    setShowRegistrationModal(true);
+  };
+
+  const handleMismatchAddNewWithSameCode = () => {
+    if (!mismatchData) return;
+    const { enteredCode, enteredName } = mismatchData;
+    setShowMismatchModal(false);
+    setEditingFarmer(null);
+    setRegistrationPrefill({
+      code: enteredCode,
+      name: enteredName,
+      fatherName: formData.fatherName || '',
+    });
+    setShowRegistrationModal(true);
+  };
+
+  const handleMismatchCancel = () => {
+    setShowMismatchModal(false);
+    setMismatchData(null);
+  };
+
+  // ── New Farmer Registration Handlers ──────────────────────────────────────
+  const handleOpenNewFarmerRegistration = () => {
+    setShowSelectionModal(false);
+    setShowParchiNameSuggestions(false);
+    setEditingFarmer(null);
+    setRegistrationPrefill({
+      code: formData.farmer_code.trim() || undefined,
+      name: formData.name.trim() || undefined,
+      fatherName: formData.fatherName.trim() || undefined,
+    });
+    setShowRegistrationModal(true);
+  };
+
+  const handleNewFarmerRegistered = (farmer: Farmer) => {
+    setShowRegistrationModal(false);
+    setShowParchiNameSuggestions(false);
+    setEditingFarmer(null);
+    setSelectedFarmer(farmer);
+    setFormData(prev => ({
+      ...prev,
+      farmer_code: farmer.farmerCode || prev.farmer_code,
+      farmerId: farmer.id,
+      parchiFarmerId: farmer.id,
+      name: farmer.name,
+      fatherName: farmer.fatherName || '',
+    }));
+    setValidationErrors(prev => ({ ...prev, farmer_code: undefined, name: undefined, fatherName: undefined }));
+    setFarmerNotFoundHint(false);
+    loadDirectoryFarmers();
+    speakText(`${farmer.name} पंजीकृत और चुने गए।`);
+  };
+
+  // ── Cane Owner Handlers ───────────────────────────────────────────────────
+  const handleSelectCaneOwner = (farmer: Farmer) => {
+    setSelectedCaneOwnerFarmer(farmer);
+    setOwnerNameInput(farmer.name);
+    setShowOwnerNameSuggestions(false);
+    setFormData(prev => ({
+      ...prev,
+      caneOwner: farmer.name,
+      caneOwnerFarmerId: farmer.id,
+    }));
+    setValidationErrors(prev => ({ ...prev, caneOwner: undefined }));
+    setShowCaneOwnerPicker(false);
+    speakText(`गन्ना मालिक ${farmer.name} चुने गए।`);
+  };
+
+  const handleNewCaneOwnerRegistered = (farmer: Farmer) => {
+    setShowCaneOwnerRegModal(false);
+    setEditingCaneOwner(null);
+    setEditingCaneOwnerErrors(undefined);
+    setShowOwnerNameSuggestions(false);
+    setSelectedCaneOwnerFarmer(farmer);
+    setOwnerNameInput(farmer.name);
+    setFormData(prev => ({
+      ...prev,
+      caneOwner: farmer.name,
+      caneOwnerFarmerId: farmer.id,
+    }));
+    setValidationErrors(prev => ({ ...prev, caneOwner: undefined }));
+    loadDirectoryFarmers();
+    speakText(`गन्ना मालिक ${farmer.name} पंजीकृत और चुने गए।`);
+  };
+
+  // ── Apply recent farmer chip ───────────────────────────────────────────────
+  const applyRecentFarmer = (farmer: RecentFarmer) => {
+    findFarmer(farmer.farmer_code, farmer.name);
   };
 
   // ── Date handler ───────────────────────────────────────────────────────────
@@ -382,22 +674,28 @@ export default function AddParchiScreen(): React.ReactElement {
 
     const errors: typeof validationErrors = {};
 
-    // 1. Validate farmer code & name & father name
-    if (!formData.farmer_code.trim()) {
+    // 1. Validate basic parchi input presence
+    const enteredCode = formData.farmer_code.trim();
+    const enteredName = formData.name.trim();
+    const enteredFather = formData.fatherName.trim();
+    const selectedParchiId = selectedFarmer?.id || formData.parchiFarmerId || formData.farmerId;
+
+    if (!enteredCode && !selectedFarmer?.mobileNumber) {
       errors.farmer_code = 'कृपया किसान कोड दर्ज करें।';
     }
-    if (!formData.name.trim()) {
-      errors.name = 'कृपया किसान का नाम दर्ज करें।';
+    if (!enteredName) {
+      errors.name = 'कृपया किसान का नाम दर्ज करें और सूची से चुनें।';
     }
-    if (!formData.fatherName.trim()) {
+    if (!enteredFather) {
       errors.fatherName = 'कृपया पिता का नाम दर्ज करें।';
     }
 
-    // 2. Validate Cane Owner
-    if (ownerType === 'other' && !ownerNameInput.trim()) {
-      errors.caneOwner = 'कृपया गन्ने के मालिक का नाम दर्ज करें।';
+    // 2. Validate Cane Owner presence
+    if (ownerType === 'other' && !selectedCaneOwnerFarmer) {
+      errors.caneOwner = ownerNameInput.trim()
+        ? 'कृपया गन्ना मालिक को सूची से चुनें या "+ नया गन्ना मालिक जोड़ें" दबाएं। केवल खोज का नाम सहेजा नहीं जा सकता।'
+        : 'कृपया डायरेक्टरी से गन्ना मालिक चुनें या नया गन्ना मालिक जोड़ें।';
     }
-    const finalOwner = ownerType === 'self' ? 'मेरा गन्ना' : ownerNameInput.trim();
 
     // 3. Validate Date
     const dateErr = validateDateForSeason(formData.date.trim());
@@ -411,6 +709,129 @@ export default function AddParchiScreen(): React.ReactElement {
       errors.quantity = 'कृपया 0 से अधिक सही तौल/मात्रा दर्ज करें।';
     }
 
+    // 5. Enforce Parchi Farmer Selection BEFORE saving (never save raw search text)
+    if (!selectedParchiId) {
+      if (!errors.name) {
+        errors.name = 'कृपया डायरेक्टरी से किसान चुनें या नया किसान पंजीकृत करें। केवल लिखा गया नाम सहेजा नहीं जा सकता।';
+      }
+      setValidationErrors(errors);
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+      speakText('कृपया पहले सही किसान चुनें या नया किसान जोड़ें।');
+
+      if (enteredCode || enteredName) {
+        const matches = await lookupFarmersForParchi({
+          farmerCode: enteredCode || undefined,
+          name: enteredName || undefined,
+        });
+        if (matches.length > 0) {
+          setMatchingFarmers(matches);
+          setShowSelectionModal(true);
+        } else {
+          setEditingFarmer(null);
+          setEditingFarmerErrors(undefined);
+          setRegistrationPrefill({
+            code: enteredCode || undefined,
+            name: enteredName || undefined,
+            fatherName: enteredFather || undefined,
+          });
+          setShowRegistrationModal(true);
+        }
+      }
+      return;
+    }
+
+    // 6. Validate Selected Parchi Farmer's completeness & duplicates
+    const parchiCheck = await validateFarmerForParchiSave(selectedParchiId, {
+      name: enteredName || undefined,
+      fatherName: enteredFather || undefined,
+      farmerCode: enteredCode || undefined,
+    });
+    if (!parchiCheck.valid) {
+      if (parchiCheck.fieldErrors.name) errors.name = parchiCheck.fieldErrors.name;
+      if (parchiCheck.fieldErrors.fatherName) errors.fatherName = parchiCheck.fieldErrors.fatherName;
+      if (parchiCheck.fieldErrors.farmerCode) errors.farmer_code = parchiCheck.fieldErrors.farmerCode;
+      if (!errors.name && parchiCheck.fieldErrors.mobileNumber) {
+        errors.farmer_code = errors.farmer_code || parchiCheck.fieldErrors.mobileNumber;
+      }
+      setValidationErrors(errors);
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+      Alert.alert(
+        'किसान विवरण अधूरे हैं',
+        parchiCheck.message || 'कृपया पर्ची सेव करने से पहले किसान की सभी अनिवार्य जानकारी भरें।',
+        [
+          { text: 'रद्द करें', style: 'cancel' },
+          {
+            text: 'विवरण पूरा करें',
+            onPress: () => {
+              if (parchiCheck.farmer) {
+                setEditingFarmer(parchiCheck.farmer);
+                setEditingFarmerErrors(parchiCheck.fieldErrors);
+                setRegistrationPrefill({
+                  code: enteredCode || parchiCheck.farmer.farmerCode,
+                  name: enteredName || parchiCheck.farmer.name,
+                  fatherName: enteredFather || parchiCheck.farmer.fatherName,
+                });
+                setShowRegistrationModal(true);
+              }
+            },
+          },
+        ]
+      );
+      return;
+    }
+
+    // 7. Validate Selected Cane Owner's completeness & duplicates
+    if (ownerType === 'other' && selectedCaneOwnerFarmer) {
+      const coCheck = await validateFarmerForParchiSave(selectedCaneOwnerFarmer.id);
+      if (!coCheck.valid) {
+        errors.caneOwner = coCheck.message || 'चयनित गन्ना मालिक का विवरण अधूरा है।';
+        setValidationErrors(errors);
+        await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+        Alert.alert(
+          'गन्ना मालिक विवरण अधूरे हैं',
+          coCheck.message || 'कृपया गन्ना मालिक की सभी अनिवार्य जानकारी भरें।',
+          [
+            { text: 'रद्द करें', style: 'cancel' },
+            {
+              text: 'विवरण पूरा करें',
+              onPress: () => {
+                if (coCheck.farmer) {
+                  setEditingCaneOwner(coCheck.farmer);
+                  setEditingCaneOwnerErrors(coCheck.fieldErrors);
+                  setShowCaneOwnerRegModal(true);
+                }
+              },
+            },
+          ]
+        );
+        return;
+      }
+    } else if (ownerType === 'other' && !selectedCaneOwnerFarmer) {
+      setValidationErrors(errors);
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+      Alert.alert(
+        'गन्ना मालिक चुनें',
+        errors.caneOwner || 'कृपया सूची से गन्ना मालिक चुनें या नया गन्ना मालिक जोड़ें।',
+        [
+          { text: 'रद्द करें', style: 'cancel' },
+          { text: 'डायरेक्टरी से चुनें', onPress: () => setShowCaneOwnerPicker(true) },
+          {
+            text: '+ नया जोड़ें',
+            onPress: () => {
+              setEditingCaneOwner(null);
+              setEditingCaneOwnerErrors(undefined);
+              setShowCaneOwnerRegModal(true);
+            },
+          },
+        ]
+      );
+      return;
+    }
+
+    const finalOwner = ownerType === 'self'
+      ? 'मेरा गन्ना'
+      : selectedCaneOwnerFarmer!.name;
+
     if (Object.keys(errors).length > 0) {
       setValidationErrors(errors);
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
@@ -420,9 +841,9 @@ export default function AddParchiScreen(): React.ReactElement {
     }
     setValidationErrors({});
 
-    // 5. Duplicate Check
+    // 8. Duplicate Parchi Check (UUID-aware)
     try {
-      const dup = await checkDuplicate(formData.name.trim(), formData.date.trim());
+      const dup = await checkDuplicate(formData.name.trim(), formData.date.trim(), undefined, selectedParchiId);
       if (dup) {
         setDuplicateInfo({
           name: formData.name.trim(),
@@ -433,20 +854,43 @@ export default function AddParchiScreen(): React.ReactElement {
         speakText('इस किसान की पर्ची पहले से मौजूद है।');
         return;
       }
-      await performSave(finalOwner);
+      await performSave(finalOwner, parchiCheck.farmer!, selectedCaneOwnerFarmer);
     } catch (e: any) {
       const msg = e instanceof Error ? e.message : 'सहेजने में समस्या।';
       Alert.alert('त्रुटि', msg);
     }
   };
 
-  const performSave = async (finalOwner: string) => {
+  const performSave = async (
+    finalOwner: string,
+    verifiedParchiFarmer?: Farmer,
+    verifiedCaneOwner?: Farmer | null
+  ) => {
     isSavingRef.current = true;
     setIsLoading(true);
     try {
       const qty = parseFloat(formData.quantity);
+
+      const parchiFid =
+        verifiedParchiFarmer?.id ||
+        selectedFarmer?.id ||
+        formData.parchiFarmerId ||
+        formData.farmerId;
+
+      if (!parchiFid) {
+        throw new Error('कृपया पहले डायरेक्टरी से सही किसान चुनें।');
+      }
+
+      const caneOwnerFid =
+        ownerType === 'self'
+          ? (loggedInUserFarmerId || undefined)
+          : (verifiedCaneOwner?.id || selectedCaneOwnerFarmer?.id);
+
       const savedTicket = await saveTicket({
-        farmer_code: formData.farmer_code.trim(),
+        farmer_code: formData.farmer_code.trim() || verifiedParchiFarmer?.farmerCode || '',
+        farmerId: parchiFid,
+        parchiFarmerId: parchiFid,
+        caneOwnerFarmerId: caneOwnerFid,
         name: formData.name.trim(),
         fatherName: formData.fatherName.trim(),
         caneOwner: finalOwner,
@@ -484,6 +928,9 @@ export default function AddParchiScreen(): React.ReactElement {
     // Reset form for next entry
     setFormData({
       farmer_code: '',
+      farmerId: undefined,
+      parchiFarmerId: undefined,
+      caneOwnerFarmerId: undefined,
       name: '',
       fatherName: '',
       caneOwner: 'मेरा गन्ना',
@@ -491,6 +938,8 @@ export default function AddParchiScreen(): React.ReactElement {
       quantity: '',
       comment: '',
     });
+    setSelectedFarmer(null);
+    setSelectedCaneOwnerFarmer(null);
     setOwnerType('self');
     setOwnerNameInput('');
     setFarmerNotFoundHint(false);
@@ -607,6 +1056,7 @@ export default function AddParchiScreen(): React.ReactElement {
           keyboardShouldPersistTaps="handled"
           automaticallyAdjustKeyboardInsets={Platform.OS === 'ios'}
           showsVerticalScrollIndicator={false}
+          onTouchStart={handleScreenTouchStart}
         >
           {/* Success Banner */}
           {savedSuccess && (
@@ -638,7 +1088,17 @@ export default function AddParchiScreen(): React.ReactElement {
                 value={formData.farmer_code}
                 onChangeText={v => {
                   const cleaned = sanitizeFarmerCode(v);
-                  setFormData(prev => ({ ...prev, farmer_code: cleaned }));
+                  setSelectedFarmer(prev =>
+                    prev && (prev.farmerCode || '').toLowerCase() === cleaned.trim().toLowerCase()
+                      ? prev
+                      : null
+                  );
+                  setFormData(prev => ({
+                    ...prev,
+                    farmer_code: cleaned,
+                    farmerId: undefined,
+                    parchiFarmerId: undefined,
+                  }));
                   setValidationErrors(prev => ({ ...prev, farmer_code: undefined }));
                 }}
                 onBlur={() => findFarmer(formData.farmer_code)}
@@ -649,13 +1109,22 @@ export default function AddParchiScreen(): React.ReactElement {
               {isLookingUp ? (
                 <ActivityIndicator size="small" color="#1B5E20" style={{ marginRight: 8 }} />
               ) : (
-                <TouchableOpacity
-                  style={styles.fieldMicBtn}
-                  onPress={() => startVoiceFor('farmer_code')}
-                  activeOpacity={0.7}
-                >
-                  <Ionicons name="mic-outline" size={18} color="#15803D" />
-                </TouchableOpacity>
+                <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                  <TouchableOpacity
+                    style={{ paddingHorizontal: 6 }}
+                    onPress={() => findFarmer(formData.farmer_code)}
+                    activeOpacity={0.7}
+                  >
+                    <Ionicons name="search" size={18} color="#15803D" />
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.fieldMicBtn}
+                    onPress={() => startVoiceFor('farmer_code')}
+                    activeOpacity={0.7}
+                  >
+                    <Ionicons name="mic-outline" size={18} color="#15803D" />
+                  </TouchableOpacity>
+                </View>
               )}
             </View>
             {Boolean(validationErrors.farmer_code) && (
@@ -668,22 +1137,53 @@ export default function AddParchiScreen(): React.ReactElement {
             {/* Farmer Not Found Hint */}
             {farmerNotFoundHint && !formData.name.trim() && (
               <View style={styles.farmerNotFoundBanner}>
-                <Ionicons name="information-circle-outline" size={15} color="#0284C7" />
-                <Text style={styles.farmerNotFoundText}>
-                  नया किसान: कृपया नीचे नाम और पिता का नाम भरें।
-                </Text>
+                <Ionicons name="information-circle-outline" size={16} color="#0284C7" />
+                <View style={{ flex: 1, marginLeft: 6 }}>
+                  <Text style={styles.farmerNotFoundText}>
+                    डायरेक्टरी में यह किसान नहीं मिला।
+                  </Text>
+                  <TouchableOpacity
+                    style={{ marginTop: 4 }}
+                    onPress={handleOpenNewFarmerRegistration}
+                    activeOpacity={0.7}
+                  >
+                    <Text style={{ fontSize: 13, fontWeight: '700', color: '#15803D' }}>
+                      + नया किसान पंजीकृत करें
+                    </Text>
+                  </TouchableOpacity>
+                </View>
               </View>
             )}
 
-            {/* Verified Farmer Box (Matching Stitch design) */}
-            {Boolean(formData.name.trim()) && (
+            {/* Verified Farmer Box (Shown when farmer selected from directory) */}
+            {Boolean(selectedFarmer) && (
               <View style={styles.verifiedBox}>
                 <View style={styles.verifiedBoxHeader}>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-                    <Ionicons name="checkmark-circle" size={15} color="#15803D" />
-                    <Text style={styles.verifiedBoxTitle}>सत्यापित किसान</Text>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                    <Ionicons name="checkmark-circle" size={16} color="#15803D" />
+                    <Text style={styles.verifiedBoxTitle}>चयनित किसान</Text>
+                    {selectedFarmer && <IdentityStatusBadge status={selectedFarmer.identityStatus} />}
                   </View>
-                  <Text style={styles.sattaNumText}>सट्टा क्र. #{formData.farmer_code || '00'}</Text>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                    <Text style={styles.sattaNumText}>सट्टा क्र. #{formData.farmer_code || '00'}</Text>
+                    <TouchableOpacity
+                      onPress={() => {
+                        setSelectedFarmer(null);
+                        setShowParchiNameSuggestions(false);
+                        setFormData(prev => ({
+                          ...prev,
+                          farmerId: undefined,
+                          parchiFarmerId: undefined,
+                          name: '',
+                          fatherName: '',
+                        }));
+                      }}
+                      style={{ flexDirection: 'row', alignItems: 'center', gap: 3 }}
+                    >
+                      <Ionicons name="swap-horizontal" size={13} color="#15803D" />
+                      <Text style={{ fontSize: 12, color: '#15803D', fontWeight: '700' }}>बदलें</Text>
+                    </TouchableOpacity>
+                  </View>
                 </View>
 
                 <View style={styles.verifiedDetailsGrid}>
@@ -702,8 +1202,11 @@ export default function AddParchiScreen(): React.ReactElement {
                       style={styles.verifiedColValueInput}
                       value={formData.name}
                       onChangeText={v => {
-                        setFormData(prev => ({ ...prev, name: sanitizeName(v) }));
+                        const cleaned = sanitizeName(v);
+                        setSelectedFarmer(null);
+                        setFormData(prev => ({ ...prev, name: cleaned, farmerId: undefined, parchiFarmerId: undefined }));
                         setValidationErrors(prev => ({ ...prev, name: undefined }));
+                        setShowParchiNameSuggestions(Boolean(cleaned.trim()));
                       }}
                       placeholder="किसान का नाम"
                     />
@@ -739,15 +1242,19 @@ export default function AddParchiScreen(): React.ReactElement {
               </View>
             )}
 
-            {/* If no verified farmer yet, allow typing names */}
-            {!formData.name.trim() && (
+            {/* If no farmer selected yet, allow typing names with live similar-farmer suggestions */}
+            {!selectedFarmer && (
               <View style={{ marginTop: 10 }}>
                 <View style={{ flexDirection: 'row', gap: 10 }}>
-                  <View style={{ flex: 1 }}>
+                  <View
+                    style={{ flex: 1 }}
+                    onTouchStart={markParchiTouchInside}
+                  >
                     <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
                       <Text style={styles.inputLabel}>किसान का नाम</Text>
                       <TouchableOpacity
                         style={[styles.smallFieldMic, isListening && activeVoiceTarget === 'name' && styles.smallFieldMicActive]}
+                        onPressIn={markParchiTouchInside}
                         onPress={() => startVoiceFor('name')}
                         activeOpacity={0.7}
                       >
@@ -758,8 +1265,21 @@ export default function AddParchiScreen(): React.ReactElement {
                       style={[styles.textInputField, Boolean(validationErrors.name) && styles.inputFieldError]}
                       value={formData.name}
                       onChangeText={v => {
-                        setFormData(prev => ({ ...prev, name: sanitizeName(v) }));
+                        const cleaned = sanitizeName(v);
+                        setFormData(prev => ({ ...prev, name: cleaned }));
                         setValidationErrors(prev => ({ ...prev, name: undefined }));
+                        setShowParchiNameSuggestions(Boolean(cleaned.trim()));
+                      }}
+                      onFocus={() => {
+                        markParchiTouchInside();
+                        if (formData.name.trim()) setShowParchiNameSuggestions(true);
+                      }}
+                      onBlur={() => {
+                        setTimeout(() => {
+                          if (!suppressParchiTouchRef.current) {
+                            clearUnselectedParchiInput();
+                          }
+                        }, 160);
                       }}
                       placeholder="नाम लिखें"
                       placeholderTextColor="#9CA3AF"
@@ -794,6 +1314,17 @@ export default function AddParchiScreen(): React.ReactElement {
                     )}
                   </View>
                 </View>
+
+                <FarmerNameSuggestionList
+                  visible={showParchiNameSuggestions}
+                  query={formData.name}
+                  farmers={allDirectoryFarmers}
+                  onInteractionStart={markParchiTouchInside}
+                  onSelect={handleSelectFarmer}
+                  onAddNew={handleOpenNewFarmerRegistration}
+                  onClose={() => clearUnselectedParchiInput()}
+                  addNewLabel="+ नया किसान जोड़ें"
+                />
               </View>
             )}
 
@@ -902,31 +1433,103 @@ export default function AddParchiScreen(): React.ReactElement {
               </TouchableOpacity>
             </View>
 
-            {/* Owner Name Input if 'अन्य' */}
+            {/* Owner Selection / Name Input if 'अन्य' */}
             {ownerType === 'other' && (
               <View style={{ marginTop: 12 }}>
-                <Text style={styles.inputLabel}>गन्ने के मालिक का नाम</Text>
-                <View style={[styles.codeFieldContainer, Boolean(validationErrors.caneOwner) && styles.inputFieldError]}>
-                  <TextInput
-                    style={styles.codeInput}
-                    value={ownerNameInput}
-                    onChangeText={v => {
-                      const cleaned = sanitizeName(v);
-                      setOwnerNameInput(cleaned);
-                      setFormData(prev => ({ ...prev, caneOwner: cleaned }));
-                      setValidationErrors(prev => ({ ...prev, caneOwner: undefined }));
-                    }}
-                    placeholder="मालिक का नाम लिखें"
-                    placeholderTextColor="#9CA3AF"
-                  />
-                  <TouchableOpacity
-                    style={styles.fieldMicBtn}
-                    onPress={() => startVoiceFor('ownerName')}
-                    activeOpacity={0.7}
-                  >
-                    <Ionicons name="mic-outline" size={18} color="#15803D" />
-                  </TouchableOpacity>
-                </View>
+                {selectedCaneOwnerFarmer ? (
+                  <View style={styles.selectedOwnerCard}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                        <Ionicons name="person-circle" size={24} color="#15803D" />
+                        <Text style={styles.selectedOwnerName}>{selectedCaneOwnerFarmer.name}</Text>
+                      </View>
+                      <IdentityStatusBadge status={selectedCaneOwnerFarmer.identityStatus} />
+                    </View>
+                    <View style={styles.selectedOwnerSubRow}>
+                      {Boolean(selectedCaneOwnerFarmer.fatherName) && (
+                        <Text style={styles.selectedOwnerDetail}>पिता: {selectedCaneOwnerFarmer.fatherName}</Text>
+                      )}
+                      {Boolean(selectedCaneOwnerFarmer.farmerCode) && (
+                        <Text style={styles.selectedOwnerDetail}>कोड: #{selectedCaneOwnerFarmer.farmerCode}</Text>
+                      )}
+                      {Boolean(selectedCaneOwnerFarmer.mobileNumber) && (
+                        <Text style={styles.selectedOwnerDetail}>मो: {selectedCaneOwnerFarmer.mobileNumber}</Text>
+                      )}
+                    </View>
+                    <TouchableOpacity
+                      style={styles.changeOwnerBtn}
+                      onPress={() => setShowCaneOwnerPicker(true)}
+                      activeOpacity={0.8}
+                    >
+                      <Ionicons name="swap-horizontal" size={14} color="#15803D" />
+                      <Text style={styles.changeOwnerBtnText}>दूसरा गन्ना मालिक चुनें</Text>
+                    </TouchableOpacity>
+                  </View>
+                ) : (
+                  <>
+                    <TouchableOpacity
+                      style={styles.pickOwnerBtn}
+                      onPress={() => setShowCaneOwnerPicker(true)}
+                      activeOpacity={0.8}
+                    >
+                      <Ionicons name="people-circle-outline" size={20} color="#15803D" />
+                      <Text style={styles.pickOwnerBtnText}>डायरेक्टरी से गन्ना मालिक चुनें / नया जोड़ें</Text>
+                    </TouchableOpacity>
+
+                    <Text style={[styles.inputLabel, { marginTop: 10 }]}>या मालिक का नाम लिखें</Text>
+                    <View
+                      style={[styles.codeFieldContainer, Boolean(validationErrors.caneOwner) && styles.inputFieldError]}
+                      onTouchStart={markOwnerTouchInside}
+                    >
+                      <TextInput
+                        style={styles.codeInput}
+                        value={ownerNameInput}
+                        onChangeText={v => {
+                          const cleaned = sanitizeName(v);
+                          setOwnerNameInput(cleaned);
+                          setFormData(prev => ({ ...prev, caneOwner: cleaned }));
+                          setValidationErrors(prev => ({ ...prev, caneOwner: undefined }));
+                          setShowOwnerNameSuggestions(Boolean(cleaned.trim()));
+                        }}
+                        onFocus={() => {
+                          markOwnerTouchInside();
+                          if (ownerNameInput.trim()) setShowOwnerNameSuggestions(true);
+                        }}
+                        onBlur={() => {
+                          setTimeout(() => {
+                            if (!suppressOwnerTouchRef.current) {
+                              clearUnselectedOwnerInput();
+                            }
+                          }, 160);
+                        }}
+                        placeholder="मालिक का नाम लिखें"
+                        placeholderTextColor="#9CA3AF"
+                      />
+                      <TouchableOpacity
+                        style={styles.fieldMicBtn}
+                        onPressIn={markOwnerTouchInside}
+                        onPress={() => startVoiceFor('ownerName')}
+                        activeOpacity={0.7}
+                      >
+                        <Ionicons name="mic-outline" size={18} color="#15803D" />
+                      </TouchableOpacity>
+                    </View>
+
+                    <FarmerNameSuggestionList
+                      visible={showOwnerNameSuggestions}
+                      query={ownerNameInput}
+                      farmers={allDirectoryFarmers}
+                      onInteractionStart={markOwnerTouchInside}
+                      onSelect={handleSelectCaneOwner}
+                      onAddNew={() => {
+                        setShowOwnerNameSuggestions(false);
+                        setShowCaneOwnerRegModal(true);
+                      }}
+                      onClose={() => clearUnselectedOwnerInput()}
+                      addNewLabel="+ नया गन्ना मालिक जोड़ें"
+                    />
+                  </>
+                )}
                 {Boolean(validationErrors.caneOwner) && (
                   <View style={styles.inlineErrorRow}>
                     <Ionicons name="alert-circle" size={14} color="#DC2626" />
@@ -956,7 +1559,17 @@ export default function AddParchiScreen(): React.ReactElement {
                 keyboardType="numeric"
                 maxLength={10}
               />
-              <Ionicons name="calendar" size={18} color="#6B7280" />
+              <VoiceMicButton
+                variant="compact"
+                onResult={t => {
+                  const parsed = parseVoiceDate(t);
+                  if (parsed) {
+                    setFormData(prev => ({ ...prev, date: parsed }));
+                    setValidationErrors(prev => ({ ...prev, date: undefined }));
+                  }
+                }}
+              />
+              <Ionicons name="calendar" size={18} color="#6B7280" style={{ marginLeft: 8 }} />
             </View>
             {Boolean(validationErrors.date) && (
               <View style={styles.inlineErrorRow}>
@@ -1133,44 +1746,75 @@ export default function AddParchiScreen(): React.ReactElement {
         </ScrollView>
       )}
 
-      {/* ── 1. Found Farmer Confirmation Modal ── */}
-      <Modal visible={showFarmerModal} transparent animationType="fade">
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalCard}>
-            <Ionicons name="person-circle" size={48} color="#15803D" style={{ alignSelf: 'center' }} />
-            <Text style={styles.modalTitle}>किसान मिल गया</Text>
-            <Text style={styles.modalDesc}>
-              कोड {formData.farmer_code} पर यह किसान दर्ज है:
-            </Text>
-            <View style={styles.modalInfoBox}>
-              <Text style={styles.modalFarmerName}>{foundPerson?.name}</Text>
-              <Text style={styles.modalFatherName}>पिता: {foundPerson?.fatherName}</Text>
-            </View>
+      {/* ── 1. Farmer Directory Selection Modal ── */}
+      <FarmerSelectionModal
+        visible={showSelectionModal}
+        farmers={matchingFarmers}
+        searchedCode={formData.farmer_code}
+        searchedName={formData.name}
+        onSelect={handleSelectFarmer}
+        onAddNew={handleOpenNewFarmerRegistration}
+        onClose={() => setShowSelectionModal(false)}
+      />
 
-            <View style={styles.modalBtnRow}>
-              <TouchableOpacity
-                style={styles.modalBtnCancel}
-                onPress={() => {
-                  setShowFarmerModal(false);
-                  setFormData(prev => ({ ...prev, name: '', fatherName: '' }));
-                }}
-              >
-                <Text style={styles.modalBtnCancelText}>नया नाम लिखें</Text>
-              </TouchableOpacity>
+      {/* ── 2. Farmer Name/Code Mismatch Modal ── */}
+      {mismatchData && (
+        <FarmerMismatchModal
+          visible={showMismatchModal}
+          enteredName={mismatchData.enteredName}
+          enteredCode={mismatchData.enteredCode}
+          existingFarmer={mismatchData.existingFarmer}
+          onSelectExistingAndCorrectParchi={handleMismatchSelectExisting}
+          onUpdateExistingFarmer={handleMismatchUpdateExisting}
+          onAddNewFarmerWithSameCode={handleMismatchAddNewWithSameCode}
+          onCancel={handleMismatchCancel}
+        />
+      )}
 
-              <TouchableOpacity
-                style={styles.modalBtnConfirm}
-                onPress={() => {
-                  setShowFarmerModal(false);
-                  Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-                }}
-              >
-                <Text style={styles.modalBtnConfirmText}>हाँ, सही है</Text>
-              </TouchableOpacity>
-            </View>
-          </View>
-        </View>
-      </Modal>
+      {/* ── 3. Farmer Registration / Edit Modal ── */}
+      <FarmerRegistrationModal
+        visible={showRegistrationModal}
+        prefillCode={registrationPrefill.code}
+        prefillName={registrationPrefill.name}
+        prefillFatherName={registrationPrefill.fatherName}
+        existingFarmerToEdit={editingFarmer}
+        initialErrors={editingFarmerErrors}
+        onSuccess={handleNewFarmerRegistered}
+        onClose={() => {
+          setShowRegistrationModal(false);
+          setEditingFarmer(null);
+          setEditingFarmerErrors(undefined);
+        }}
+      />
+
+      {/* ── 4. Cane Owner Picker Modal ── */}
+      <CaneOwnerPickerModal
+        visible={showCaneOwnerPicker}
+        initialSearchQuery={ownerNameInput.trim()}
+        onSelect={handleSelectCaneOwner}
+        onAddNew={() => {
+          setShowCaneOwnerPicker(false);
+          setEditingCaneOwner(null);
+          setEditingCaneOwnerErrors(undefined);
+          setShowCaneOwnerRegModal(true);
+        }}
+        onClose={() => setShowCaneOwnerPicker(false)}
+      />
+
+      {/* ── 5. Cane Owner Registration Modal ── */}
+      <FarmerRegistrationModal
+        visible={showCaneOwnerRegModal}
+        prefillName={ownerNameInput.trim() || undefined}
+        existingFarmerToEdit={editingCaneOwner}
+        initialErrors={editingCaneOwnerErrors}
+        isCaneOwnerMode={true}
+        onSuccess={handleNewCaneOwnerRegistered}
+        onClose={() => {
+          setShowCaneOwnerRegModal(false);
+          setEditingCaneOwner(null);
+          setEditingCaneOwnerErrors(undefined);
+        }}
+      />
 
       {/* ── 2. Duplicate Parchi Warning Modal ── */}
       <Modal visible={duplicateModalVisible} transparent animationType="fade">
@@ -2039,5 +2683,55 @@ const styles = StyleSheet.create({
   },
   smallFieldMicActive: {
     backgroundColor: '#DC2626',
+  },
+  selectedOwnerCard: {
+    backgroundColor: '#F0FDF4',
+    borderWidth: 1,
+    borderColor: '#BBF7D0',
+    borderRadius: 12,
+    padding: 12,
+  },
+  selectedOwnerName: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: '#15803D',
+  },
+  selectedOwnerSubRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10,
+    marginTop: 6,
+  },
+  selectedOwnerDetail: {
+    fontSize: 12,
+    color: '#4B5563',
+  },
+  changeOwnerBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    marginTop: 10,
+    alignSelf: 'flex-start',
+  },
+  changeOwnerBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#15803D',
+  },
+  pickOwnerBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    backgroundColor: '#F0FDF4',
+    borderWidth: 1,
+    borderColor: '#86EFAC',
+    borderRadius: 12,
+    paddingVertical: 12,
+  },
+  pickOwnerBtnText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#15803D',
   },
 });

@@ -19,6 +19,7 @@ import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import { ExpoSpeechRecognitionModule, useSpeechRecognitionEvent } from 'expo-speech-recognition';
+import { VoiceMicButton, isVoiceMicButtonActive } from './VoiceMicButton';
 import { saveFarmerProfile } from '../utils/storage';
 import { sanitizeName, sanitizeFarmerCode } from '../utils/inputSanitizers';
 import { Colors, Shadows, Radii, Typography } from '../constants/theme';
@@ -44,6 +45,7 @@ export default function FarmerProfileSetupScreen({ onComplete, onSkip }: Props):
     setActiveVoiceField(null);
   });
   useSpeechRecognitionEvent('result', event => {
+    if (isVoiceMicButtonActive()) return;
     const text = event.results[0]?.transcript ?? '';
     if (!text) return;
     const clean = text.trim();
@@ -247,7 +249,15 @@ export default function FarmerProfileSetupScreen({ onComplete, onSkip }: Props):
 
           {/* 3. Farmer Code */}
           <View style={styles.inputGroup}>
-            <Text style={styles.label}>किसान कोड / सट्टा क्र. (वैकल्पिक)</Text>
+            <View style={styles.labelRow}>
+              <Text style={styles.label}>किसान कोड / सट्टा क्र. (वैकल्पिक)</Text>
+              <VoiceMicButton
+                variant="badge"
+                size={15}
+                label="बोलकर लिखें"
+                onResult={t => setFarmerCode(sanitizeFarmerCode(t))}
+              />
+            </View>
             <View style={styles.inputBox}>
               <Ionicons name="barcode-outline" size={18} color="#6B7280" style={styles.inputIcon} />
               <TextInput

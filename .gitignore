@@ -47,3 +47,6 @@ app-example
 
 # design reference
 design-reference/*
+
+# scratch and temporary builds
+scratch/

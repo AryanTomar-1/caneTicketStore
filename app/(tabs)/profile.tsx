@@ -21,6 +21,8 @@ import { useRouter } from 'expo-router';
 import * as Haptics from 'expo-haptics';
 import * as Speech from 'expo-speech';
 import { ExpoSpeechRecognitionModule, useSpeechRecognitionEvent } from 'expo-speech-recognition';
+import { VoiceMicButton, isVoiceMicButtonActive } from '../../components/VoiceMicButton';
+import { sanitizeFarmerCode } from '../../utils/inputSanitizers';
 import Constants from 'expo-constants';
 import { useBackup } from '../../context/BackupContext';
 import {
@@ -28,6 +30,7 @@ import {
   saveFarmerProfile,
   formatDateTime,
 } from '../../utils/storage';
+import { getFarmerStats } from '../../utils/farmerStorage';
 import {
   getAudioGuideEnabled,
   setAudioGuideEnabled,
@@ -51,6 +54,7 @@ export default function ProfileScreen(): React.ReactElement {
   const [editName, setEditName] = useState<string>('');
   const [editFatherName, setEditFatherName] = useState<string>('');
   const [editCode, setEditCode] = useState<string>('');
+  const [farmerCount, setFarmerCount] = useState<number>(0);
 
   // Voice State for Edit Modal
   const [isVoiceListening, setIsVoiceListening] = useState<boolean>(false);
@@ -71,6 +75,8 @@ export default function ProfileScreen(): React.ReactElement {
       setProfile(p);
       const ag = await getAudioGuideEnabled();
       setAudioGuide(ag);
+      const stats = await getFarmerStats();
+      setFarmerCount(stats.total);
     } catch (e) {
       console.warn('Error loading profile:', e);
     }
@@ -103,6 +109,7 @@ export default function ProfileScreen(): React.ReactElement {
     setActiveVoiceField(null);
   });
   useSpeechRecognitionEvent('result', event => {
+    if (isVoiceMicButtonActive()) return;
     const text = event.results[0]?.transcript ?? '';
     if (!text) return;
     const clean = text.trim();
@@ -344,7 +351,52 @@ export default function ProfileScreen(): React.ReactElement {
           </View>
         </View>
 
-        {/* 2. Backup & Restore Section */}
+        {/* 2. My Farmers / मेरे किसान Section */}
+        <View style={styles.sectionHeaderRow}>
+          <View style={styles.sectionTitleRow}>
+            <Ionicons name="people" size={20} color="#15803D" />
+            <Text style={styles.sectionTitle}>मेरे किसान (My Farmers)</Text>
+          </View>
+          <View style={[styles.cloudBadge, { backgroundColor: '#DCFCE7' }]}>
+            <Text style={[styles.cloudBadgeText, { color: '#15803D' }]}>
+              {farmerCount} किसान दर्ज
+            </Text>
+          </View>
+        </View>
+
+        <TouchableOpacity
+          style={[styles.card, { borderColor: '#86EFAC' }]}
+          onPress={() => {
+            Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+            router.push('/farmers' as any);
+          }}
+          activeOpacity={0.85}
+        >
+          <View style={styles.backupCardTop}>
+            <View style={[styles.backupIconBox, { backgroundColor: '#15803D' }]}>
+              <Ionicons name="people-circle" size={26} color="#FFFFFF" />
+            </View>
+            <View style={styles.backupCardTexts}>
+              <Text style={styles.backupCardTitle}>किसान डायरेक्टरी व प्रबंधन</Text>
+              <Text style={styles.backupCardSubtitle}>
+                सत्यापित, अधूरे व अनंतिम किसान, विलय और सुधार...
+              </Text>
+            </View>
+            <Ionicons name="chevron-forward" size={20} color="#94A3B8" />
+          </View>
+
+          <View style={[styles.backupStatusPill, { backgroundColor: '#F0FDF4' }]}>
+            <View style={styles.backupStatusLeft}>
+              <View style={[styles.statusDot, { backgroundColor: '#15803D' }]} />
+              <Text style={[styles.backupStatusLabel, { color: '#15803D' }]}>केंद्रीय डायरेक्टरी:</Text>
+            </View>
+            <Text style={[styles.backupStatusTime, { color: '#166534', fontWeight: '700' }]}>
+              किसान सूची देखें →
+            </Text>
+          </View>
+        </TouchableOpacity>
+
+        {/* 3. Backup & Restore Section */}
         <View style={styles.sectionHeaderRow}>
           <View style={styles.sectionTitleRow}>
             <MaterialCommunityIcons name="sync" size={20} color="#B45309" />
@@ -586,7 +638,14 @@ export default function ProfileScreen(): React.ReactElement {
 
             {/* Farmer Code */}
             <View style={styles.inputGroup}>
-              <Text style={styles.inputLabel}>किसान कोड / सट्टा क्र.</Text>
+              <View style={styles.labelMicRow}>
+                <Text style={styles.inputLabel}>किसान कोड / सट्टा क्र.</Text>
+                <VoiceMicButton
+                  variant="badge"
+                  size={15}
+                  onResult={t => setEditCode(sanitizeFarmerCode(t))}
+                />
+              </View>
               <TextInput
                 style={styles.modalInput}
                 value={editCode}

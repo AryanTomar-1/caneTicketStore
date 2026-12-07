@@ -19,6 +19,7 @@ import * as Haptics from 'expo-haptics';
 import * as Speech from 'expo-speech';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { ExpoSpeechRecognitionModule, useSpeechRecognitionEvent } from 'expo-speech-recognition';
+import { isVoiceMicButtonActive } from '../../components/VoiceMicButton';
 
 import { Colors, Typography, Spacing, Radii, Shadows } from '../../constants/theme';
 import SeasonSelector from '../../components/SeasonSelector';
@@ -121,7 +122,7 @@ export default function HomeScreen(): React.ReactElement {
     setIsSearchListening(false);
   });
   useSpeechRecognitionEvent('result', event => {
-    if (!isFocused) return;
+    if (!isFocused || isVoiceMicButtonActive()) return;
     const text = event.results[0]?.transcript ?? '';
     if (text) {
       setSearchQuery(text);

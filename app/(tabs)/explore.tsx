@@ -37,7 +37,12 @@ import {
   clearMillPaymentSettings,
   getCaneRate,
   setCaneRate,
+  getFarmerProfile,
 } from '../../utils/storage';
+import {
+  getAllFarmers,
+  validateFarmerForParchiSave,
+} from '../../utils/farmerStorage';
 import {
   formatDateInput,
   isValidDate,
@@ -56,8 +61,18 @@ import {
   sanitizeSearchText,
   sanitizeFarmerCode,
 } from '../../utils/inputSanitizers';
-import { Ticket, MillPaymentSettings } from '../../types';
+import { Ticket, MillPaymentSettings, Farmer } from '../../types';
 import SeasonSelector from '../../components/SeasonSelector';
+import {
+  FarmerNameSuggestionList,
+  FarmerRegistrationModal,
+} from '../../components/FarmerDirectoryModal';
+import {
+  VoiceMicButton,
+  isVoiceMicButtonActive,
+  parseVoiceDate,
+  parseVoiceNumber,
+} from '../../components/VoiceMicButton';
 import ProfileSidebar from '../../components/ProfileSidebar';
 import { useSeason } from '../../context/SeasonContext';
 import { useBackup } from '../../context/BackupContext';
@@ -155,6 +170,69 @@ export default function ExploreScreen(): React.ReactElement {
     comment: '',
   });
   const [editOwnerType, setEditOwnerType] = useState<'self' | 'other'>('self');
+  const [allDirectoryFarmers, setAllDirectoryFarmers] = useState<Farmer[]>([]);
+  const [loggedInUserFarmerId, setLoggedInUserFarmerId] = useState<string | null>(null);
+  const [editSelectedParchiFarmer, setEditSelectedParchiFarmer] = useState<Farmer | null>(null);
+  const [editSelectedCaneOwnerFarmer, setEditSelectedCaneOwnerFarmer] = useState<Farmer | null>(null);
+  const [showEditParchiSuggestions, setShowEditParchiSuggestions] = useState<boolean>(false);
+  const [showEditOwnerSuggestions, setShowEditOwnerSuggestions] = useState<boolean>(false);
+  const [editRegTarget, setEditRegTarget] = useState<'parchi' | 'caneOwner' | null>(null);
+  const [editRegFarmer, setEditRegFarmer] = useState<Farmer | null>(null);
+  const [editRegErrors, setEditRegErrors] = useState<{ [key: string]: string } | undefined>(undefined);
+
+  // Refs for immediate clear-on-outside-tap / blur when searching without selecting
+  const suppressEditParchiTouchRef = useRef(false);
+  const suppressEditOwnerTouchRef = useRef(false);
+  const editSelectedParchiRef = useRef<Farmer | null>(null);
+  const editSelectedOwnerRef = useRef<Farmer | null>(null);
+  const showEditParchiSuggestionsRef = useRef(false);
+  const showEditOwnerSuggestionsRef = useRef(false);
+  const editFormNameRef = useRef('');
+  const editFormOwnerRef = useRef('');
+
+  editSelectedParchiRef.current = editSelectedParchiFarmer;
+  editSelectedOwnerRef.current = editSelectedCaneOwnerFarmer;
+  showEditParchiSuggestionsRef.current = showEditParchiSuggestions;
+  showEditOwnerSuggestionsRef.current = showEditOwnerSuggestions;
+  editFormNameRef.current = editForm.name;
+  editFormOwnerRef.current = editForm.caneOwner;
+
+  const markEditParchiTouchInside = () => {
+    suppressEditParchiTouchRef.current = true;
+    setTimeout(() => {
+      suppressEditParchiTouchRef.current = false;
+    }, 280);
+  };
+
+  const markEditOwnerTouchInside = () => {
+    suppressEditOwnerTouchRef.current = true;
+    setTimeout(() => {
+      suppressEditOwnerTouchRef.current = false;
+    }, 280);
+  };
+
+  const clearUnselectedEditParchiInput = () => {
+    if (!editSelectedParchiRef.current && editFormNameRef.current.trim()) {
+      setEditForm(p => ({ ...p, name: '' }));
+    }
+    setShowEditParchiSuggestions(false);
+  };
+
+  const clearUnselectedEditOwnerInput = () => {
+    if (!editSelectedOwnerRef.current && editFormOwnerRef.current.trim()) {
+      setEditForm(p => ({ ...p, caneOwner: '' }));
+    }
+    setShowEditOwnerSuggestions(false);
+  };
+
+  const handleExploreEditTouchStart = () => {
+    if (!suppressEditParchiTouchRef.current && showEditParchiSuggestionsRef.current && !editSelectedParchiRef.current) {
+      clearUnselectedEditParchiInput();
+    }
+    if (!suppressEditOwnerTouchRef.current && showEditOwnerSuggestionsRef.current && !editSelectedOwnerRef.current) {
+      clearUnselectedEditOwnerInput();
+    }
+  };
 
   // ── Rate & Mill Settings ──────────────────────────────────────────────────
   const [pricePerQty, setPricePerQty] = useState<string>('');
@@ -479,7 +557,7 @@ export default function ExploreScreen(): React.ReactElement {
     setActiveEditMicField(null);
   });
   useSpeechRecognitionEvent('result', event => {
-    if (!isFocused) return;
+    if (!isFocused || isVoiceMicButtonActive()) return;
     const text = event.results[0]?.transcript ?? '';
     if (!text) return;
 
@@ -684,12 +762,33 @@ export default function ExploreScreen(): React.ReactElement {
   };
 
   // ── Edit ───────────────────────────────────────────────────────────────────
-  const openEditModal = (ticket: Ticket) => {
+  const loadDirectoryFarmers = useCallback(async () => {
+    try {
+      const list = await getAllFarmers();
+      setAllDirectoryFarmers(list);
+      return list;
+    } catch {
+      return [];
+    }
+  }, []);
+
+  useEffect(() => {
+    loadDirectoryFarmers();
+    getFarmerProfile()
+      .then(p => {
+        if (p?.farmerId) setLoggedInUserFarmerId(p.farmerId);
+      })
+      .catch(() => {});
+  }, [loadDirectoryFarmers]);
+
+  const openEditModal = async (ticket: Ticket) => {
     setEditTicket(ticket);
     const isSelf = ticket.caneOwner === 'मेरा गन्ना';
     setEditOwnerType(isSelf ? 'self' : 'other');
     setEditValidationErrors({});
     setActiveEditMicField(null);
+    setShowEditParchiSuggestions(false);
+    setShowEditOwnerSuggestions(false);
     setEditForm({
       farmer_code: ticket.farmer_code || '',
       name: ticket.name,
@@ -700,6 +799,45 @@ export default function ExploreScreen(): React.ReactElement {
       comment: ticket.comment || '',
     });
     setShowActionMenu(false);
+
+    const farmersList = allDirectoryFarmers.length > 0 ? allDirectoryFarmers : await loadDirectoryFarmers();
+    const pId = ticket.parchiFarmerId || ticket.farmerId;
+    setEditSelectedParchiFarmer(pId ? farmersList.find(f => f.id === pId) || null : null);
+    setEditSelectedCaneOwnerFarmer(
+      ticket.caneOwnerFarmerId ? farmersList.find(f => f.id === ticket.caneOwnerFarmerId) || null : null
+    );
+  };
+
+  const handleSelectEditParchiFarmer = (f: Farmer) => {
+    setEditSelectedParchiFarmer(f);
+    setShowEditParchiSuggestions(false);
+    setEditForm(prev => ({
+      ...prev,
+      name: f.name,
+      fatherName: f.fatherName || prev.fatherName,
+      farmer_code: prev.farmer_code || f.farmerCode || '',
+    }));
+    setEditValidationErrors(p => ({ ...p, name: '', fatherName: '' }));
+  };
+
+  const handleSelectEditCaneOwnerFarmer = (f: Farmer) => {
+    setEditSelectedCaneOwnerFarmer(f);
+    setShowEditOwnerSuggestions(false);
+    setEditForm(prev => ({ ...prev, caneOwner: f.name }));
+    setEditValidationErrors(p => ({ ...p, caneOwner: '' }));
+  };
+
+  const handleExploreEditRegSuccess = (f: Farmer) => {
+    const target = editRegTarget;
+    setEditRegTarget(null);
+    setEditRegFarmer(null);
+    setEditRegErrors(undefined);
+    loadDirectoryFarmers();
+    if (target === 'parchi') {
+      handleSelectEditParchiFarmer(f);
+    } else if (target === 'caneOwner') {
+      handleSelectEditCaneOwnerFarmer(f);
+    }
   };
 
   const handleSaveEdit = async () => {
@@ -709,7 +847,9 @@ export default function ExploreScreen(): React.ReactElement {
     const errors: { [key: string]: string } = {};
     if (!name.trim()) errors.name = 'किसान का नाम आवश्यक है।';
     if (!fatherName.trim()) errors.fatherName = 'पिता का नाम आवश्यक है।';
-    if (!caneOwner.trim()) errors.caneOwner = 'गन्ना मालिक का नाम आवश्यक है।';
+    if (editOwnerType === 'other' && !caneOwner.trim()) {
+      errors.caneOwner = 'गन्ना मालिक का नाम आवश्यक है।';
+    }
     if (!date.trim()) {
       errors.date = 'तारीख आवश्यक है।';
     } else if (!isValidDate(date.trim())) {
@@ -719,6 +859,112 @@ export default function ExploreScreen(): React.ReactElement {
     const qtyNum = parseFloat(quantity);
     if (!quantity.trim() || isNaN(qtyNum) || qtyNum <= 0) {
       errors.quantity = 'मात्रा 0 से अधिक सही संख्या होनी चाहिए।';
+    }
+
+    // 1. Enforce Parchi Farmer selection (never save raw un-selected search text)
+    if (!editSelectedParchiFarmer) {
+      errors.name =
+        errors.name ||
+        'कृपया सूची से सही किसान चुनें या "+ नया किसान जोड़ें" दबाएं। केवल खोज नाम सहेजा नहीं जा सकता।';
+      setEditValidationErrors(errors);
+      setShowEditParchiSuggestions(Boolean(name.trim()));
+      Alert.alert(
+        'किसान चुनें',
+        'कृपया डायरेक्टरी से सही किसान चुनें या नया किसान पंजीकृत करें। केवल खोज के लिए लिखा गया नाम सहेजा नहीं जा सकता।',
+        [
+          { text: 'ठीक है', style: 'cancel' },
+          {
+            text: '+ नया किसान जोड़ें',
+            onPress: () => {
+              setEditRegFarmer(null);
+              setEditRegErrors(undefined);
+              setEditRegTarget('parchi');
+            },
+          },
+        ]
+      );
+      return;
+    }
+
+    // 2. Validate Parchi Farmer completeness & duplicates
+    const parchiCheck = await validateFarmerForParchiSave(editSelectedParchiFarmer.id, {
+      name: name.trim(),
+      fatherName: fatherName.trim(),
+      farmerCode: farmer_code.trim(),
+    });
+    if (!parchiCheck.valid) {
+      if (parchiCheck.fieldErrors.name) errors.name = parchiCheck.fieldErrors.name;
+      if (parchiCheck.fieldErrors.fatherName) errors.fatherName = parchiCheck.fieldErrors.fatherName;
+      setEditValidationErrors(errors);
+      Alert.alert(
+        'किसान विवरण अधूरे हैं',
+        parchiCheck.message || 'कृपया किसान की सभी अनिवार्य जानकारी भरें।',
+        [
+          { text: 'रद्द करें', style: 'cancel' },
+          {
+            text: 'विवरण पूरा करें',
+            onPress: () => {
+              if (parchiCheck.farmer) {
+                setEditRegFarmer(parchiCheck.farmer);
+                setEditRegErrors(parchiCheck.fieldErrors);
+                setEditRegTarget('parchi');
+              }
+            },
+          },
+        ]
+      );
+      return;
+    }
+
+    // 3. Enforce Cane Owner selection & completeness when 'other'
+    if (editOwnerType === 'other') {
+      if (!editSelectedCaneOwnerFarmer) {
+        errors.caneOwner =
+          errors.caneOwner ||
+          'कृपया सूची से गन्ना मालिक चुनें या "+ नया गन्ना मालिक जोड़ें" दबाएं। केवल खोज नाम सहेजा नहीं जा सकता।';
+        setEditValidationErrors(errors);
+        setShowEditOwnerSuggestions(Boolean(caneOwner.trim()));
+        Alert.alert(
+          'गन्ना मालिक चुनें',
+          'कृपया सूची से सही गन्ना मालिक चुनें या नया गन्ना मालिक जोड़ें। केवल खोज के लिए लिखा गया नाम सहेजा नहीं जा सकता।',
+          [
+            { text: 'ठीक है', style: 'cancel' },
+            {
+              text: '+ नया जोड़ें',
+              onPress: () => {
+                setEditRegFarmer(null);
+                setEditRegErrors(undefined);
+                setEditRegTarget('caneOwner');
+              },
+            },
+          ]
+        );
+        return;
+      }
+
+      const coCheck = await validateFarmerForParchiSave(editSelectedCaneOwnerFarmer.id);
+      if (!coCheck.valid) {
+        errors.caneOwner = coCheck.message || 'गन्ना मालिक का विवरण अधूरा है।';
+        setEditValidationErrors(errors);
+        Alert.alert(
+          'गन्ना मालिक विवरण अधूरे हैं',
+          coCheck.message || 'कृपया गन्ना मालिक की सभी अनिवार्य जानकारी भरें।',
+          [
+            { text: 'रद्द करें', style: 'cancel' },
+            {
+              text: 'विवरण पूरा करें',
+              onPress: () => {
+                if (coCheck.farmer) {
+                  setEditRegFarmer(coCheck.farmer);
+                  setEditRegErrors(coCheck.fieldErrors);
+                  setEditRegTarget('caneOwner');
+                }
+              },
+            },
+          ]
+        );
+        return;
+      }
     }
 
     if (Object.keys(errors).length > 0) {
@@ -732,7 +978,7 @@ export default function ExploreScreen(): React.ReactElement {
     setIsSavingEdit(true);
 
     try {
-      const dup = await checkDuplicate(name.trim(), date.trim(), editTicket.id);
+      const dup = await checkDuplicate(name.trim(), date.trim(), editTicket.id, editSelectedParchiFarmer.id);
       if (dup) {
         Alert.alert('डुप्लीकेट', `"${name.trim()}" का ${date.trim()} को रिकॉर्ड पहले से मौजूद है।`);
         isSavingEditRef.current = false;
@@ -740,8 +986,17 @@ export default function ExploreScreen(): React.ReactElement {
         return;
       }
 
+      const parchiFid = editSelectedParchiFarmer.id;
+      const caneOwnerFid =
+        editOwnerType === 'self' || caneOwner.trim() === 'मेरा गन्ना'
+          ? (loggedInUserFarmerId || undefined)
+          : editSelectedCaneOwnerFarmer?.id;
+
       await updateTicket(editTicket.id, {
         farmer_code: farmer_code.trim(),
+        farmerId: parchiFid,
+        parchiFarmerId: parchiFid,
+        caneOwnerFarmerId: caneOwnerFid,
         name: name.trim(),
         fatherName: fatherName.trim(),
         caneOwner: caneOwner.trim(),
@@ -754,6 +1009,9 @@ export default function ExploreScreen(): React.ReactElement {
       const updatedItem: Ticket = {
         ...editTicket,
         farmer_code: farmer_code.trim(),
+        farmerId: parchiFid,
+        parchiFarmerId: parchiFid,
+        caneOwnerFarmerId: caneOwnerFid,
         name: name.trim(),
         fatherName: fatherName.trim(),
         caneOwner: caneOwner.trim(),
@@ -1789,7 +2047,9 @@ export default function ExploreScreen(): React.ReactElement {
             <ScrollView
               style={styles.screenModalScroll}
               contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 40 }}
+              keyboardShouldPersistTaps="handled"
               showsVerticalScrollIndicator={false}
+              onTouchStart={handleExploreEditTouchStart}
             >
               {/* Voice Helper Banner */}
               <View style={styles.voiceAssistantBanner}>
@@ -1847,8 +2107,22 @@ export default function ExploreScreen(): React.ReactElement {
 
                 {/* Editable Name & Father Name */}
                 <View style={{ flexDirection: 'row', gap: 10, marginTop: 12 }}>
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.editInputLabel}>किसान का नाम *</Text>
+                  <View style={{ flex: 1 }} onTouchStart={markEditParchiTouchInside}>
+                    <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                      <Text style={styles.editInputLabel}>किसान का नाम *</Text>
+                      <VoiceMicButton
+                        variant="compact"
+                        size={14}
+                        onPressIn={markEditParchiTouchInside}
+                        onResult={t => {
+                          const cleaned = sanitizeName(t);
+                          setEditValidationErrors(p => ({ ...p, name: '' }));
+                          setEditSelectedParchiFarmer(null);
+                          setEditForm(p => ({ ...p, name: cleaned }));
+                          setShowEditParchiSuggestions(Boolean(cleaned.trim()));
+                        }}
+                      />
+                    </View>
                     <TextInput
                       style={[
                         styles.editGeneralInput,
@@ -1856,8 +2130,24 @@ export default function ExploreScreen(): React.ReactElement {
                       ]}
                       value={editForm.name}
                       onChangeText={v => {
+                        const cleaned = sanitizeName(v);
                         setEditValidationErrors(p => ({ ...p, name: '' }));
-                        setEditForm(p => ({ ...p, name: sanitizeName(v) }));
+                        setEditSelectedParchiFarmer(null);
+                        setEditForm(p => ({ ...p, name: cleaned }));
+                        setShowEditParchiSuggestions(Boolean(cleaned.trim()));
+                      }}
+                      onFocus={() => {
+                        markEditParchiTouchInside();
+                        if (editForm.name.trim() && !editSelectedParchiFarmer) {
+                          setShowEditParchiSuggestions(true);
+                        }
+                      }}
+                      onBlur={() => {
+                        setTimeout(() => {
+                          if (!suppressEditParchiTouchRef.current) {
+                            clearUnselectedEditParchiInput();
+                          }
+                        }, 160);
                       }}
                       placeholder="किसान का नाम"
                       placeholderTextColor="#9CA3AF"
@@ -1868,7 +2158,17 @@ export default function ExploreScreen(): React.ReactElement {
                   </View>
 
                   <View style={{ flex: 1 }}>
-                    <Text style={styles.editInputLabel}>पिता का नाम *</Text>
+                    <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                      <Text style={styles.editInputLabel}>पिता का नाम *</Text>
+                      <VoiceMicButton
+                        variant="compact"
+                        size={14}
+                        onResult={t => {
+                          setEditValidationErrors(p => ({ ...p, fatherName: '' }));
+                          setEditForm(p => ({ ...p, fatherName: sanitizeName(t) }));
+                        }}
+                      />
+                    </View>
                     <TextInput
                       style={[
                         styles.editGeneralInput,
@@ -1887,6 +2187,22 @@ export default function ExploreScreen(): React.ReactElement {
                     )}
                   </View>
                 </View>
+
+                <FarmerNameSuggestionList
+                  visible={showEditParchiSuggestions}
+                  query={editForm.name}
+                  farmers={allDirectoryFarmers}
+                  onInteractionStart={markEditParchiTouchInside}
+                  onSelect={handleSelectEditParchiFarmer}
+                  onAddNew={() => {
+                    setShowEditParchiSuggestions(false);
+                    setEditRegFarmer(null);
+                    setEditRegErrors(undefined);
+                    setEditRegTarget('parchi');
+                  }}
+                  onClose={() => clearUnselectedEditParchiInput()}
+                  addNewLabel="+ नया किसान जोड़ें"
+                />
               </View>
 
               {/* 2. Cane Owner Card */}
@@ -1967,8 +2283,22 @@ export default function ExploreScreen(): React.ReactElement {
                 </View>
 
                 {editOwnerType === 'other' && (
-                  <View style={{ marginTop: 12 }}>
-                    <Text style={styles.editInputLabel}>मालिक का नाम दर्ज करें *</Text>
+                  <View style={{ marginTop: 12 }} onTouchStart={markEditOwnerTouchInside}>
+                    <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                      <Text style={styles.editInputLabel}>मालिक का नाम दर्ज करें *</Text>
+                      <VoiceMicButton
+                        variant="compact"
+                        size={14}
+                        onPressIn={markEditOwnerTouchInside}
+                        onResult={t => {
+                          const cleaned = sanitizeName(t);
+                          setEditValidationErrors(p => ({ ...p, caneOwner: '' }));
+                          setEditSelectedCaneOwnerFarmer(null);
+                          setEditForm(p => ({ ...p, caneOwner: cleaned }));
+                          setShowEditOwnerSuggestions(Boolean(cleaned.trim()));
+                        }}
+                      />
+                    </View>
                     <TextInput
                       style={[
                         styles.editGeneralInput,
@@ -1976,8 +2306,24 @@ export default function ExploreScreen(): React.ReactElement {
                       ]}
                       value={editForm.caneOwner}
                       onChangeText={v => {
+                        const cleaned = sanitizeName(v);
                         setEditValidationErrors(p => ({ ...p, caneOwner: '' }));
-                        setEditForm(p => ({ ...p, caneOwner: sanitizeName(v) }));
+                        setEditSelectedCaneOwnerFarmer(null);
+                        setEditForm(p => ({ ...p, caneOwner: cleaned }));
+                        setShowEditOwnerSuggestions(Boolean(cleaned.trim()));
+                      }}
+                      onFocus={() => {
+                        markEditOwnerTouchInside();
+                        if (editForm.caneOwner.trim() && !editSelectedCaneOwnerFarmer) {
+                          setShowEditOwnerSuggestions(true);
+                        }
+                      }}
+                      onBlur={() => {
+                        setTimeout(() => {
+                          if (!suppressEditOwnerTouchRef.current) {
+                            clearUnselectedEditOwnerInput();
+                          }
+                        }, 160);
                       }}
                       placeholder="उदा. राम सिंह"
                       placeholderTextColor="#9CA3AF"
@@ -1985,6 +2331,22 @@ export default function ExploreScreen(): React.ReactElement {
                     {Boolean(editValidationErrors.caneOwner) && (
                       <Text style={styles.errorInlineText}>{editValidationErrors.caneOwner}</Text>
                     )}
+
+                    <FarmerNameSuggestionList
+                      visible={showEditOwnerSuggestions}
+                      query={editForm.caneOwner}
+                      farmers={allDirectoryFarmers}
+                      onInteractionStart={markEditOwnerTouchInside}
+                      onSelect={handleSelectEditCaneOwnerFarmer}
+                      onAddNew={() => {
+                        setShowEditOwnerSuggestions(false);
+                        setEditRegFarmer(null);
+                        setEditRegErrors(undefined);
+                        setEditRegTarget('caneOwner');
+                      }}
+                      onClose={() => clearUnselectedEditOwnerInput()}
+                      addNewLabel="+ नया गन्ना मालिक जोड़ें"
+                    />
                   </View>
                 )}
               </View>
@@ -2015,6 +2377,17 @@ export default function ExploreScreen(): React.ReactElement {
                     placeholderTextColor="#9CA3AF"
                     keyboardType="numeric"
                     maxLength={10}
+                  />
+                  <VoiceMicButton
+                    variant="compact"
+                    style={{ marginLeft: 8 }}
+                    onResult={t => {
+                      const parsed = parseVoiceDate(t);
+                      if (parsed) {
+                        setEditValidationErrors(p => ({ ...p, date: '' }));
+                        setEditForm(p => ({ ...p, date: parsed }));
+                      }
+                    }}
                   />
                   <Ionicons name="calendar" size={20} color="#6B7280" style={{ marginLeft: 8 }} />
                 </View>
@@ -2215,6 +2588,29 @@ export default function ExploreScreen(): React.ReactElement {
             </ScrollView>
           </View>
         )}
+
+        {/* Nested Farmer Registration / Completion Modal inside Edit Parchi */}
+        <FarmerRegistrationModal
+          visible={editRegTarget !== null}
+          prefillCode={editRegTarget === 'parchi' ? editForm.farmer_code.trim() || undefined : undefined}
+          prefillName={
+            editRegTarget === 'parchi'
+              ? editForm.name.trim() || undefined
+              : editRegTarget === 'caneOwner'
+              ? editForm.caneOwner.trim() || undefined
+              : undefined
+          }
+          prefillFatherName={editRegTarget === 'parchi' ? editForm.fatherName.trim() || undefined : undefined}
+          existingFarmerToEdit={editRegFarmer}
+          initialErrors={editRegErrors}
+          isCaneOwnerMode={editRegTarget === 'caneOwner'}
+          onSuccess={handleExploreEditRegSuccess}
+          onClose={() => {
+            setEditRegTarget(null);
+            setEditRegFarmer(null);
+            setEditRegErrors(undefined);
+          }}
+        />
       </Modal>
 
       {/* ── 9. ACTION SHEET MENU MODAL (When tapping ⋮) ── */}
@@ -2382,38 +2778,60 @@ export default function ExploreScreen(): React.ReactElement {
                     </TouchableOpacity>
                   )}
                 </View>
-                <TextInput
-                  style={[
-                    styles.editInputBox,
-                    { color: '#111827', backgroundColor: '#FFFFFF', fontSize: 15 },
-                    Boolean(filterDate && !validateFilterDate(filterDate).isValid) && {
-                      borderColor: '#DC2626',
-                      borderWidth: 1.5,
-                    },
-                  ]}
-                  value={filterDate}
-                  onChangeText={t => {
-                    // Do NOT auto-insert slashes; accept digits and manual slash
-                    const clean = t.replace(/[^\d/]/g, '').slice(0, 10);
-                    setFilterDate(clean);
-                    const val = validateFilterDate(clean);
-                    if (val.isValid) {
-                      applyAllFilters(
-                        tickets,
-                        searchText,
-                        selectedNames,
-                        clean,
-                        selectedOwners,
-                        filterPaymentStatus,
-                        millSettingsRef.current
-                      );
-                    }
-                  }}
-                  placeholder="उदा. 1, 12, 11/2026 या 2025"
-                  placeholderTextColor="#9CA3AF"
-                  keyboardType="numbers-and-punctuation"
-                  maxLength={10}
-                />
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                  <TextInput
+                    style={[
+                      styles.editInputBox,
+                      { flex: 1, color: '#111827', backgroundColor: '#FFFFFF', fontSize: 15 },
+                      Boolean(filterDate && !validateFilterDate(filterDate).isValid) && {
+                        borderColor: '#DC2626',
+                        borderWidth: 1.5,
+                      },
+                    ]}
+                    value={filterDate}
+                    onChangeText={t => {
+                      // Do NOT auto-insert slashes; accept digits and manual slash
+                      const clean = t.replace(/[^\d/]/g, '').slice(0, 10);
+                      setFilterDate(clean);
+                      const val = validateFilterDate(clean);
+                      if (val.isValid) {
+                        applyAllFilters(
+                          tickets,
+                          searchText,
+                          selectedNames,
+                          clean,
+                          selectedOwners,
+                          filterPaymentStatus,
+                          millSettingsRef.current
+                        );
+                      }
+                    }}
+                    placeholder="उदा. 1, 12, 11/2026 या 2025"
+                    placeholderTextColor="#9CA3AF"
+                    keyboardType="numbers-and-punctuation"
+                    maxLength={10}
+                  />
+                  <VoiceMicButton
+                    onResult={t => {
+                      const parsed = parseVoiceDate(t) || t.replace(/[^\d/]/g, '').slice(0, 10);
+                      if (parsed) {
+                        setFilterDate(parsed);
+                        const val = validateFilterDate(parsed);
+                        if (val.isValid) {
+                          applyAllFilters(
+                            tickets,
+                            searchText,
+                            selectedNames,
+                            parsed,
+                            selectedOwners,
+                            filterPaymentStatus,
+                            millSettingsRef.current
+                          );
+                        }
+                      }
+                    }}
+                  />
+                </View>
 
                 {/* Date Validation Hint / Error */}
                 {Boolean(filterDate && !validateFilterDate(filterDate).isValid) && (
@@ -2555,10 +2973,14 @@ export default function ExploreScreen(): React.ReactElement {
                   placeholderTextColor="#9CA3AF"
                 />
                 {ownerSearchText.length > 0 && (
-                  <TouchableOpacity onPress={() => setOwnerSearchText('')}>
+                  <TouchableOpacity onPress={() => setOwnerSearchText('')} style={{ marginRight: 6 }}>
                     <Ionicons name="close-circle" size={16} color="#9CA3AF" />
                   </TouchableOpacity>
                 )}
+                <VoiceMicButton
+                  variant="compact"
+                  onResult={t => setOwnerSearchText(t.trim())}
+                />
               </View>
             )}
 
@@ -2715,10 +3137,14 @@ export default function ExploreScreen(): React.ReactElement {
                 placeholderTextColor="#9CA3AF"
               />
               {farmerSearchText.length > 0 && (
-                <TouchableOpacity onPress={() => setFarmerSearchText('')}>
+                <TouchableOpacity onPress={() => setFarmerSearchText('')} style={{ marginRight: 6 }}>
                   <Ionicons name="close-circle" size={16} color="#9CA3AF" />
                 </TouchableOpacity>
               )}
+              <VoiceMicButton
+                variant="compact"
+                onResult={t => setFarmerSearchText(t.trim())}
+              />
             </View>
 
             {/* List */}
@@ -2829,14 +3255,22 @@ export default function ExploreScreen(): React.ReactElement {
             <Text style={{ fontSize: 12, color: '#6B7280', marginBottom: 12 }}>
               इस तारीख तक की पर्चियां 'भुगतान हो गया' दिखाई देंगी।
             </Text>
-            <TextInput
-              style={styles.editInputBox}
-              value={millDateInput}
-              onChangeText={t => setMillDateInput(formatDateInput(t))}
-              placeholder="DD/MM/YYYY"
-              keyboardType="numeric"
-              maxLength={10}
-            />
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+              <TextInput
+                style={[styles.editInputBox, { flex: 1 }]}
+                value={millDateInput}
+                onChangeText={t => setMillDateInput(formatDateInput(t))}
+                placeholder="DD/MM/YYYY"
+                keyboardType="numeric"
+                maxLength={10}
+              />
+              <VoiceMicButton
+                onResult={t => {
+                  const parsed = parseVoiceDate(t);
+                  if (parsed) setMillDateInput(parsed);
+                }}
+              />
+            </View>
             {!!millDateError && (
               <Text style={{ fontSize: 12, color: '#DC2626', marginTop: 4 }}>{millDateError}</Text>
             )}
@@ -2866,13 +3300,21 @@ export default function ExploreScreen(): React.ReactElement {
         <View style={styles.actionMenuBackdrop}>
           <View style={styles.actionMenuCard}>
             <Text style={styles.actionMenuTitle}>सीजन गन्ना दर (₹ प्रति क्विंटल)</Text>
-            <TextInput
-              style={[styles.editInputBox, { fontSize: 20, fontWeight: '800', marginTop: 10 }]}
-              value={rateInput}
-              onChangeText={v => setRateInput(sanitizeRate(v))}
-              placeholder="उदा: 350"
-              keyboardType="decimal-pad"
-            />
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 10 }}>
+              <TextInput
+                style={[styles.editInputBox, { flex: 1, fontSize: 20, fontWeight: '800' }]}
+                value={rateInput}
+                onChangeText={v => setRateInput(sanitizeRate(v))}
+                placeholder="उदा: 350"
+                keyboardType="decimal-pad"
+              />
+              <VoiceMicButton
+                onResult={t => {
+                  const num = parseVoiceNumber(t);
+                  if (num) setRateInput(sanitizeRate(num));
+                }}
+              />
+            </View>
 
             <View style={{ flexDirection: 'row', gap: 10, marginTop: 14 }}>
               <TouchableOpacity

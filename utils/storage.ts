@@ -2,6 +2,10 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { getSelectedSeason, getCurrentStartYear, makeSeasonId, getAllSeasons } from './season';
 import { Ticket, TicketInput, Season, RecentFarmer, MillPaymentSettings, BackupPayload, FarmerProfile } from '../types';
 
+// Re-export Central Farmer Directory storage & services
+export * from './farmerStorage';
+export * from './migration';
+
 // ─── Storage keys ─────────────────────────────────────────────────────────────
 
 const seasonKey = (seasonId: string) => `cane_tickets_${seasonId}`;
@@ -99,14 +103,18 @@ const upsertRecentFarmer = async (farmer: RecentFarmer): Promise<void> => {
 export const checkDuplicate = async (
   name: string,
   date: string,
-  excludeId?: string
+  excludeId?: string,
+  farmerId?: string
 ): Promise<Ticket | null> => {
   const tickets = await getAllTickets();
-  return tickets.find(t =>
-    t.name.trim().toLowerCase() === name.trim().toLowerCase() &&
-    t.date === date &&
-    t.id !== excludeId
-  ) ?? null;
+  return tickets.find(t => {
+    if (t.id === excludeId || t.date !== date) return false;
+    const tFid = t.parchiFarmerId || t.farmerId;
+    if (farmerId && tFid) {
+      return tFid === farmerId;
+    }
+    return t.name.trim().toLowerCase() === name.trim().toLowerCase();
+  }) ?? null;
 };
 
 // ─── Create (single) ──────────────────────────────────────────────────────────
@@ -116,9 +124,14 @@ export const saveTicket = async (ticket: TicketInput): Promise<Ticket> => {
   const seasonId = await getSelectedSeason();
   const existing = await getTicketsBySeason(seasonId);
 
+  const fid = ticket.parchiFarmerId || ticket.farmerId;
+
   const newTicket: Ticket = {
     ...ticket,
     id: generateId(),
+    farmerId: fid,
+    parchiFarmerId: fid,
+    caneOwnerFarmerId: ticket.caneOwnerFarmerId,
     seasonId,
     createdAt: new Date().toISOString(),
   };
@@ -143,11 +156,14 @@ export const saveTicket = async (ticket: TicketInput): Promise<Ticket> => {
 
 export interface BatchSaveInput {
   farmer_code: string;
+  farmerId?: string;
+  parchiFarmerId?: string;
   name: string;
   fatherName: string;
   slips: {
     date: string;
     caneOwner: string;
+    caneOwnerFarmerId?: string;
     quantity: number;
     comment: string;
   }[];
@@ -165,9 +181,14 @@ export const saveBatchTickets = async (input: BatchSaveInput): Promise<Ticket[]>
   const existing = await getTicketsBySeason(seasonId);
   const now = new Date().toISOString();
 
+  const fid = input.parchiFarmerId || input.farmerId;
+
   const newTickets: Ticket[] = input.slips.map(slip => ({
     id: generateId(),
     farmer_code: input.farmer_code,
+    farmerId: fid,
+    parchiFarmerId: fid,
+    caneOwnerFarmerId: slip.caneOwnerFarmerId,
     name: input.name,
     fatherName: input.fatherName,
     caneOwner: slip.caneOwner,
@@ -284,23 +305,37 @@ export const setCaneRate = async (seasonId: string, rate: string): Promise<void>
   } catch { /* silent */ }
 };
 
+import { getAllFarmers, restoreFarmersFromBackup } from './farmerStorage';
+import { migrateHistoricalFarmerRecords } from './migration';
+
 // ─── Backup & Restore ─────────────────────────────────────────────────────────
 
-/** Export ALL seasons' data + mill payment settings as a single JSON payload */
+/** Export ALL seasons' data + Central Farmer Directory + profile + rates + schema version */
 export const exportFullDatabase = async (): Promise<BackupPayload> => {
   const seasons = getAllSeasons();
+  const farmers = await getAllFarmers();
+  const profile = await getFarmerProfile();
+  const verRaw = await AsyncStorage.getItem('@cane_schema_version');
+  const schemaVersion = verRaw ? parseInt(verRaw, 10) : 2;
+
   const payload: BackupPayload = {
-    version: 1,
+    version: 2,
     exportedAt: new Date().toISOString(),
     appName: 'SmartKissan',
     seasons: [],
     millPaymentSettings: {},
+    caneRates: {},
+    farmers,
+    profile,
+    schemaVersion,
   };
 
   for (const season of seasons) {
     const tickets = await getTicketsBySeason(season.id);
     payload.seasons.push({ seasonId: season.id, tickets });
     payload.millPaymentSettings[season.id] = await getMillPaymentSettings(season.id);
+    const rate = await getCaneRate(season.id);
+    if (rate) payload.caneRates![season.id] = rate;
   }
 
   return payload;
@@ -313,6 +348,9 @@ export interface RestoreResult {
   addedCount: number;
   skippedCount: number;
   seasonCount: number;
+  farmersRestored?: number;
+  migratedAfterRestore?: boolean;
+  conflictCount?: number;
 }
 
 export const importDatabase = async (
@@ -326,10 +364,10 @@ export const importDatabase = async (
     throw new Error('बैकअप फ़ाइल पढ़ने में त्रुटि। कृपया सही JSON फ़ाइल चुनें।');
   }
 
-  // Basic schema validation
+  // Basic schema validation: accept both legacy v1 and modern v2 backups
   if (
     payload.appName !== 'SmartKissan' ||
-    payload.version !== 1 ||
+    (payload.version !== 1 && payload.version !== 2) ||
     !Array.isArray(payload.seasons)
   ) {
     throw new Error('यह SmartKissan बैकअप फ़ाइल नहीं है या फ़ाइल खराब है।');
@@ -377,7 +415,52 @@ export const importDatabase = async (
     }
   }
 
-  return { addedCount, skippedCount, seasonCount: payload.seasons.length };
+  // Restore cane rates
+  if (payload.caneRates && typeof payload.caneRates === 'object') {
+    for (const [seasonId, rate] of Object.entries(payload.caneRates)) {
+      if (rate) {
+        await setCaneRate(seasonId, rate);
+      }
+    }
+  }
+
+  // Restore or migrate Farmer Directory
+  let farmersRestored = 0;
+  let conflictCount = 0;
+  let migratedAfterRestore = false;
+
+  if (payload.farmers && Array.isArray(payload.farmers) && payload.farmers.length > 0) {
+    // Modern v2 backup with Farmer Directory
+    const res = await restoreFarmersFromBackup(payload.farmers, mode);
+    farmersRestored = res.restoredCount;
+    conflictCount = res.conflictCount;
+  } else {
+    // Legacy v1 backup without Farmer Directory: automatically migrate historical records!
+    await migrateHistoricalFarmerRecords({ force: true });
+    migratedAfterRestore = true;
+  }
+
+  // Restore profile if available
+  if (payload.profile) {
+    const currentProf = await getFarmerProfile();
+    if (!currentProf.name || mode === 'replace') {
+      await saveFarmerProfile(payload.profile);
+    }
+  }
+
+  // Restore schema version
+  if (payload.schemaVersion) {
+    await AsyncStorage.setItem('@cane_schema_version', String(payload.schemaVersion));
+  }
+
+  return {
+    addedCount,
+    skippedCount,
+    seasonCount: payload.seasons.length,
+    farmersRestored,
+    migratedAfterRestore,
+    conflictCount,
+  };
 };
 
 // ─── Auto cleanup: remove season data older than 4 years ─────────────────────

@@ -34,6 +34,7 @@ import { isOnline } from '../backup/SyncManager';
 import { DriveBackupPayload, DriveMetadata } from '../backup/BackupTypes';
 import { formatDateTime } from '../utils/storage';
 import { speakIfEnabled } from '../utils/audioGuide';
+import { VoiceMicButton } from '../components/VoiceMicButton';
 import { Shadows } from '../constants/theme';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -484,6 +485,13 @@ export default function BackupSetupScreen({
                 keyboardType="email-address"
                 autoCapitalize="none"
                 autoCorrect={false}
+              />
+              <VoiceMicButton
+                variant="compact"
+                onResult={t => {
+                  setEmail(t.replace(/\s+/g, '').toLowerCase());
+                  if (emailError) setEmailError('');
+                }}
               />
             </View>
             {emailError ? <Text style={styles.errorText}>⚠️ {emailError}</Text> : null}

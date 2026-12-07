@@ -30,7 +30,10 @@ import {
   getMillPaymentSettings, setMillPaymentSettings,
   getCaneRate, setCaneRate,
   exportFullDatabase,
+  getFarmerProfile, saveFarmerProfile,
 } from '../utils/storage';
+import { getAllFarmers, restoreFarmersFromBackup } from '../utils/farmerStorage';
+import { migrateHistoricalFarmerRecords } from '../utils/migration';
 import AsyncStorageLib from '@react-native-async-storage/async-storage';
 import { Ticket, MillPaymentSettings } from '../types';
 
@@ -74,6 +77,11 @@ const buildBackupPayload = async (): Promise<DriveBackupPayload> => {
     caneRates[season.id] = await getCaneRate(season.id);
   }
 
+  const farmers = await getAllFarmers();
+  const profile = await getFarmerProfile();
+  const verRaw = await AsyncStorageLib.getItem('@cane_schema_version');
+  const schemaVersion = verRaw ? parseInt(verRaw, 10) : 2;
+
   return {
     backupVersion: BACKUP_VERSION,
     appVersion: getAppVersion(),
@@ -84,6 +92,9 @@ const buildBackupPayload = async (): Promise<DriveBackupPayload> => {
     millPaymentSettings,
     caneRates,
     deletedIds,
+    farmers,
+    profile,
+    schemaVersion,
   };
 };
 
@@ -349,8 +360,44 @@ export const restoreFromDrive = async (
     }
   }
 
-  console.log(`[BACKUP] Restore complete: added=${addedCount}, updated=${updatedCount}, skipped=${skippedCount}`);
-  return { addedCount, updatedCount, skippedCount, seasonCount, conflictCount };
+  // Restore Farmer Directory
+  let farmersRestored = 0;
+  let migratedAfterRestore = false;
+  if (payload.farmers && Array.isArray(payload.farmers) && payload.farmers.length > 0) {
+    const res = await restoreFarmersFromBackup(payload.farmers, mode);
+    farmersRestored = res.restoredCount;
+    conflictCount += res.conflictCount;
+  } else {
+    // Old backup without farmers: trigger historical migration automatically
+    await migrateHistoricalFarmerRecords({ force: true });
+    migratedAfterRestore = true;
+  }
+
+  // Restore profile if present
+  if (payload.profile) {
+    const currentProf = await getFarmerProfile();
+    if (!currentProf.name || mode === 'replace') {
+      await saveFarmerProfile(payload.profile);
+    }
+  }
+
+  // Restore schema version
+  if (payload.schemaVersion) {
+    await AsyncStorageLib.setItem('@cane_schema_version', String(payload.schemaVersion));
+  }
+
+  console.log(
+    `[BACKUP] Restore complete: added=${addedCount}, updated=${updatedCount}, skipped=${skippedCount}, farmersRestored=${farmersRestored}`
+  );
+  return {
+    addedCount,
+    updatedCount,
+    skippedCount,
+    seasonCount,
+    conflictCount,
+    farmersRestored,
+    migratedAfterRestore,
+  };
 };
 
 // ─── Check for existing backup ────────────────────────────────────────────────

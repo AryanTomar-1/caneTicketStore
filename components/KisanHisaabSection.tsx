@@ -21,11 +21,13 @@ import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import * as Haptics from 'expo-haptics';
 import { ExpoSpeechRecognitionModule, useSpeechRecognitionEvent } from 'expo-speech-recognition';
-import { Ticket, FarmerProfile } from '../types';
+import { Ticket, FarmerProfile, Farmer } from '../types';
 import { calculateKisanHisaab, FarmerHisaabItem } from '../utils/kisanHisaabHelpers';
 import { saveFarmerProfile } from '../utils/storage';
+import { getAllFarmers, ensureAppOwnerFarmerId } from '../utils/farmerStorage';
 import { sanitizeName, sanitizeFarmerCode } from '../utils/inputSanitizers';
-import { Colors, Typography, Shadows } from '../constants/theme';
+import { Shadows } from '../constants/theme';
+import { VoiceMicButton, isVoiceMicButtonActive } from './VoiceMicButton';
 
 interface Props {
   seasonId: string;
@@ -43,6 +45,9 @@ export default function KisanHisaabSection({
   onProfileUpdated,
 }: Props): React.ReactElement {
   const router = useRouter();
+
+  // Central Directory Farmers State
+  const [allFarmers, setAllFarmers] = useState<Farmer[]>([]);
 
   // Profile Edit Modal State
   const [showProfileModal, setShowProfileModal] = useState<boolean>(false);
@@ -62,6 +67,7 @@ export default function KisanHisaabSection({
     setActiveVoiceField(null);
   });
   useSpeechRecognitionEvent('result', event => {
+    if (isVoiceMicButtonActive()) return;
     const text = event.results[0]?.transcript ?? '';
     if (!text) return;
     const sanitized = sanitizeName(text);
@@ -136,12 +142,26 @@ export default function KisanHisaabSection({
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       setShowProfileModal(false);
       onProfileUpdated?.();
-    } catch (err) {
+    } catch {
       Alert.alert('त्रुटि', 'प्रोफाइल सहेजने में विफल।');
     } finally {
       setIsSaving(false);
     }
   };
+
+  // Sync directory farmers and ensure logged-in user has a central Farmer UUID
+  React.useEffect(() => {
+    getAllFarmers().then(setAllFarmers).catch(() => {});
+    if (profile && !profile.farmerId && profile.name) {
+      ensureAppOwnerFarmerId(profile)
+        .then(updated => {
+          if (updated.farmerId && updated.farmerId !== profile.farmerId) {
+            onProfileUpdated?.();
+          }
+        })
+        .catch(() => {});
+    }
+  }, [profile, onProfileUpdated]);
 
   // ── Calculation ─────────────────────────────────────────────────────────────
   const hisaab = useMemo(() => {
@@ -149,8 +169,9 @@ export default function KisanHisaabSection({
       tickets,
       profile,
       seasonRate,
+      allFarmers,
     });
-  }, [tickets, profile, seasonRate]);
+  }, [tickets, profile, seasonRate, allFarmers]);
 
   return (
     <View style={styles.container}>
@@ -300,12 +321,38 @@ export default function KisanHisaabSection({
 
           {/* Farmer-Wise Cards List */}
           <View style={styles.farmersListSection}>
-            <Text style={styles.farmersListHeader}>
-              किसान-वार लेन-देन ({hisaab.farmers.length})
-            </Text>
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
+              <Text style={styles.farmersListHeader}>
+                किसान-वार लेन-देन ({hisaab.farmers.length})
+              </Text>
+              {hisaab.unresolvedCount > 0 && (
+                <View style={styles.unresolvedAlertPill}>
+                  <Ionicons name="time" size={12} color="#D97706" />
+                  <Text style={styles.unresolvedAlertPillText}>
+                    {hisaab.unresolvedCount} अनंतिम रिकॉर्ड
+                  </Text>
+                </View>
+              )}
+            </View>
 
             {hisaab.farmers.map(farmer => (
-              <FarmerCardItem key={farmer.key} item={farmer} />
+              <FarmerCardItem
+                key={farmer.key}
+                item={farmer}
+                onPress={() => {
+                  if (farmer.farmerId) {
+                    router.push({
+                      pathname: '/farmer-detail',
+                      params: { id: farmer.farmerId },
+                    } as any);
+                  } else {
+                    Alert.alert(
+                      'अनसुलझा रिकॉर्ड (Unresolved Record)',
+                      `यह लेन-देन "${farmer.name}" के नाम दर्ज है, परंतु केंद्रीय किसान आईडी से संबद्ध नहीं है।\n\nकृपया किसान डायरेक्टरी में जाकर इसे जोड़ें या सत्यापित करें।`
+                    );
+                  }
+                }}
+              />
             ))}
           </View>
         </View>
@@ -399,17 +446,27 @@ export default function KisanHisaabSection({
             {/* Field 3: Kisan Code */}
             <View style={styles.inputGroup}>
               <Text style={styles.fieldLabel}>किसान कोड *</Text>
-              <TextInput
-                style={styles.textInputNoMic}
-                value={inputCode}
-                onChangeText={v => {
-                  setInputCode(sanitizeFarmerCode(v));
-                  setValidationError('');
-                }}
-                placeholder="उदा. K001 या 12345"
-                placeholderTextColor="#9CA3AF"
-                autoCapitalize="characters"
-              />
+              <View style={styles.inputRow}>
+                <TextInput
+                  style={styles.textInput}
+                  value={inputCode}
+                  onChangeText={v => {
+                    setInputCode(sanitizeFarmerCode(v));
+                    setValidationError('');
+                  }}
+                  placeholder="उदा. K001 या 12345"
+                  placeholderTextColor="#9CA3AF"
+                  autoCapitalize="characters"
+                />
+                <VoiceMicButton
+                  style={styles.micButton}
+                  size={18}
+                  onResult={t => {
+                    setInputCode(sanitizeFarmerCode(t));
+                    setValidationError('');
+                  }}
+                />
+              </View>
             </View>
 
             {Boolean(validationError) && (
@@ -446,19 +503,37 @@ export default function KisanHisaabSection({
   );
 }
 
-// ── Farmer Card Item (Non-clickable, clean summary) ─────────────────────────
-function FarmerCardItem({ item }: { item: FarmerHisaabItem }): React.ReactElement {
+// ── Farmer Card Item (Interactive summary) ──────────────────────────────────
+function FarmerCardItem({
+  item,
+  onPress,
+}: {
+  item: FarmerHisaabItem;
+  onPress?: () => void;
+}): React.ReactElement {
   const isReceive = item.status === 'receive';
   const isGive = item.status === 'give';
 
   return (
-    <View style={styles.farmerCard}>
+    <TouchableOpacity
+      style={styles.farmerCard}
+      onPress={onPress}
+      activeOpacity={0.75}
+    >
       {/* Top Identity Row */}
       <View style={styles.farmerCardHeader}>
         <View style={{ flex: 1, marginRight: 8 }}>
-          <Text style={styles.farmerCardName} numberOfLines={1}>
-            {item.name}
-          </Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+            <Text style={styles.farmerCardName} numberOfLines={1}>
+              {item.name}
+            </Text>
+            {item.isUnresolved && (
+              <View style={styles.unresolvedBadge}>
+                <Ionicons name="time-outline" size={10} color="#B45309" />
+                <Text style={styles.unresolvedBadgeText}>अनंतिम</Text>
+              </View>
+            )}
+          </View>
           <View style={styles.farmerCardSubRow}>
             {Boolean(item.farmer_code) && (
               <Text style={styles.farmerCardCode}>कोड: {item.farmer_code}</Text>
@@ -468,43 +543,53 @@ function FarmerCardItem({ item }: { item: FarmerHisaabItem }): React.ReactElemen
                 {item.farmer_code ? ' • ' : ''}पिता: {item.fatherName}
               </Text>
             )}
+            {Boolean(item.village) && (
+              <Text style={styles.farmerCardFather} numberOfLines={1}>
+                {' • '}गाँव: {item.village}
+              </Text>
+            )}
           </View>
         </View>
 
-        {/* Status Badge */}
-        <View
-          style={[
-            styles.statusPill,
-            isReceive
-              ? styles.statusPillReceive
-              : isGive
-              ? styles.statusPillGive
-              : styles.statusPillSettled,
-          ]}
-        >
-          <Ionicons
-            name={
-              isReceive
-                ? 'arrow-down-circle'
-                : isGive
-                ? 'arrow-up-circle'
-                : 'checkmark-circle'
-            }
-            size={13}
-            color={isReceive ? '#15803D' : isGive ? '#B45309' : '#475569'}
-          />
-          <Text
+        {/* Status Badge & Arrow */}
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+          <View
             style={[
-              styles.statusPillText,
+              styles.statusPill,
               isReceive
-                ? styles.statusPillTextReceive
+                ? styles.statusPillReceive
                 : isGive
-                ? styles.statusPillTextGive
-                : styles.statusPillTextSettled,
+                ? styles.statusPillGive
+                : styles.statusPillSettled,
             ]}
           >
-            {isReceive ? 'लेना है' : isGive ? 'देना है' : 'बराबर'}
-          </Text>
+            <Ionicons
+              name={
+                isReceive
+                  ? 'arrow-down-circle'
+                  : isGive
+                  ? 'arrow-up-circle'
+                  : 'checkmark-circle'
+              }
+              size={13}
+              color={isReceive ? '#15803D' : isGive ? '#B45309' : '#475569'}
+            />
+            <Text
+              style={[
+                styles.statusPillText,
+                isReceive
+                  ? styles.statusPillTextReceive
+                  : isGive
+                  ? styles.statusPillTextGive
+                  : styles.statusPillTextSettled,
+              ]}
+            >
+              {isReceive ? 'लेना है' : isGive ? 'देना है' : 'बराबर'}
+            </Text>
+          </View>
+          {Boolean(item.farmerId) && (
+            <Ionicons name="chevron-forward" size={16} color="#94A3B8" />
+          )}
         </View>
       </View>
 
@@ -556,7 +641,7 @@ function FarmerCardItem({ item }: { item: FarmerHisaabItem }): React.ReactElemen
             : '0 Q • ₹0 (हिसाब बराबर)'}
         </Text>
       </View>
-    </View>
+    </TouchableOpacity>
   );
 }
 
@@ -1098,5 +1183,33 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: '700',
     color: '#FFFFFF',
+  },
+  unresolvedAlertPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#FEF3C7',
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 999,
+    gap: 4,
+  },
+  unresolvedAlertPillText: {
+    fontSize: 10,
+    fontWeight: '700',
+    color: '#B45309',
+  },
+  unresolvedBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#FEF3C7',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 4,
+    gap: 2,
+  },
+  unresolvedBadgeText: {
+    fontSize: 9,
+    fontWeight: '700',
+    color: '#B45309',
   },
 });

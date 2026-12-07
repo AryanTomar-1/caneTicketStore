@@ -19,10 +19,32 @@ import {
   getRecentFarmers,
   checkDuplicate,
   saveBatchTickets,
+  getFarmerProfile,
+  saveFarmerProfile,
 } from '../utils/storage';
+import {
+  lookupFarmersForParchi,
+  associateFarmerCode,
+  getAllFarmers,
+  validateFarmerForParchiSave,
+} from '../utils/farmerStorage';
+import {
+  FarmerSelectionModal,
+  FarmerMismatchModal,
+  FarmerRegistrationModal,
+  CaneOwnerPickerModal,
+  FarmerNameSuggestionList,
+  IdentityStatusBadge,
+} from './FarmerDirectoryModal';
+import {
+  VoiceMicButton,
+  isVoiceMicButtonActive,
+  parseVoiceDate,
+  parseVoiceNumber,
+} from './VoiceMicButton';
 import { formatDateInput, isValidDate, todayFormatted, yesterdayFormatted } from '../utils/dateHelpers';
 import { sanitizeComment, sanitizeFarmerCode, sanitizeName, sanitizeQuantity } from '../utils/inputSanitizers';
-import { BatchSlipItem, RecentFarmer, Ticket } from '../types';
+import { BatchSlipItem, RecentFarmer, Ticket, Farmer } from '../types';
 import { useSeason } from '../context/SeasonContext';
 import { useBackup } from '../context/BackupContext';
 import { useKeyboard } from '../hooks/useKeyboard';
@@ -47,6 +69,38 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
   const [farmerError, setFarmerError] = useState('');
   const [isFarmerSectionExpanded, setIsFarmerSectionExpanded] = useState(true);
 
+  // Central Farmer Directory State for Header Farmer
+  const [selectedFarmer, setSelectedFarmer] = useState<Farmer | null>(null);
+  const [matchingFarmers, setMatchingFarmers] = useState<Farmer[]>([]);
+  const [showSelectionModal, setShowSelectionModal] = useState(false);
+
+  const [showMismatchModal, setShowMismatchModal] = useState(false);
+  const [mismatchData, setMismatchData] = useState<{
+    enteredName: string;
+    enteredCode: string;
+    existingFarmer: Farmer;
+  } | null>(null);
+
+  const [showRegistrationModal, setShowRegistrationModal] = useState(false);
+  const [registrationPrefill, setRegistrationPrefill] = useState<{
+    code?: string;
+    name?: string;
+    fatherName?: string;
+  }>({});
+  const [editingFarmer, setEditingFarmer] = useState<Farmer | null>(null);
+  const [editingFarmerErrors, setEditingFarmerErrors] = useState<{ [key: string]: string } | undefined>(undefined);
+
+  // Cane Owner Directory State for Staged Slips
+  const [selectedCaneOwnerFarmer, setSelectedCaneOwnerFarmer] = useState<Farmer | null>(null);
+  const [showCaneOwnerPicker, setShowCaneOwnerPicker] = useState(false);
+  const [showCaneOwnerRegModal, setShowCaneOwnerRegModal] = useState(false);
+  const [editingCaneOwner, setEditingCaneOwner] = useState<Farmer | null>(null);
+  const [editingCaneOwnerErrors, setEditingCaneOwnerErrors] = useState<{ [key: string]: string } | undefined>(undefined);
+  const [loggedInUserFarmerId, setLoggedInUserFarmerId] = useState<string | null>(null);
+  const [allDirectoryFarmers, setAllDirectoryFarmers] = useState<Farmer[]>([]);
+  const [showBatchNameSuggestions, setShowBatchNameSuggestions] = useState(false);
+  const [showOwnerNameSuggestions, setShowOwnerNameSuggestions] = useState(false);
+
   // ── Recent farmers ────────────────────────────────────────────────────────
   const [recentFarmers, setRecentFarmers] = useState<RecentFarmer[]>([]);
 
@@ -57,6 +111,60 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
   const [ownerName, setOwnerName] = useState('');
   const [quantity, setQuantity] = useState('');
   const [comment, setComment] = useState('');
+
+  // Refs for immediate clear-on-outside-tap / blur when searching without selecting
+  const suppressBatchTouchRef = useRef(false);
+  const suppressOwnerTouchRef = useRef(false);
+  const selectedFarmerRef = useRef<Farmer | null>(null);
+  const selectedOwnerRef = useRef<Farmer | null>(null);
+  const showBatchSuggestionsRef = useRef(false);
+  const showOwnerSuggestionsRef = useRef(false);
+  const batchNameRef = useRef('');
+  const ownerNameRef = useRef('');
+
+  selectedFarmerRef.current = selectedFarmer;
+  selectedOwnerRef.current = selectedCaneOwnerFarmer;
+  showBatchSuggestionsRef.current = showBatchNameSuggestions;
+  showOwnerSuggestionsRef.current = showOwnerNameSuggestions;
+  batchNameRef.current = farmerName;
+  ownerNameRef.current = ownerName;
+
+  const markBatchTouchInside = () => {
+    suppressBatchTouchRef.current = true;
+    setTimeout(() => {
+      suppressBatchTouchRef.current = false;
+    }, 280);
+  };
+
+  const markOwnerTouchInside = () => {
+    suppressOwnerTouchRef.current = true;
+    setTimeout(() => {
+      suppressOwnerTouchRef.current = false;
+    }, 280);
+  };
+
+  const clearUnselectedBatchInput = () => {
+    if (!selectedFarmerRef.current && batchNameRef.current.trim()) {
+      setFarmerName('');
+    }
+    setShowBatchNameSuggestions(false);
+  };
+
+  const clearUnselectedOwnerInput = () => {
+    if (!selectedOwnerRef.current && ownerNameRef.current.trim()) {
+      setOwnerName('');
+    }
+    setShowOwnerNameSuggestions(false);
+  };
+
+  const handleScreenTouchStart = () => {
+    if (!suppressBatchTouchRef.current && showBatchSuggestionsRef.current && !selectedFarmerRef.current) {
+      clearUnselectedBatchInput();
+    }
+    if (!suppressOwnerTouchRef.current && showOwnerSuggestionsRef.current && !selectedOwnerRef.current) {
+      clearUnselectedOwnerInput();
+    }
+  };
 
   // ── Staged Slips List ─────────────────────────────────────────────────────
   const [stagedSlips, setStagedSlips] = useState<BatchSlipItem[]>([]);
@@ -74,8 +182,46 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
   const scrollRef = useRef<ScrollView>(null);
   const qtyRef = useRef<TextInput>(null);
 
+  const loadDirectoryFarmers = useCallback(async () => {
+    try {
+      const list = await getAllFarmers();
+      setAllDirectoryFarmers(list);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   useEffect(() => {
     loadRecentFarmers();
+    loadDirectoryFarmers();
+  }, [loadDirectoryFarmers]);
+
+  // ── Load Logged-in User Profile Farmer UUID ────────────────────────────────
+  useEffect(() => {
+    getFarmerProfile()
+      .then(async profile => {
+        if (profile.farmerId) {
+          setLoggedInUserFarmerId(profile.farmerId);
+        } else {
+          try {
+            const allF = await getAllFarmers();
+            let found = profile.farmer_code
+              ? allF.find(f => f.farmerCode && f.farmerCode.toLowerCase() === profile.farmer_code.toLowerCase())
+              : null;
+            if (!found && profile.name) {
+              found = allF.find(f => f.name.toLowerCase() === profile.name.toLowerCase());
+            }
+            if (found) {
+              profile.farmerId = found.id;
+              await saveFarmerProfile(profile);
+              setLoggedInUserFarmerId(found.id);
+            }
+          } catch {
+            // ignore
+          }
+        }
+      })
+      .catch(() => {});
   }, []);
 
   const loadRecentFarmers = async () => {
@@ -83,70 +229,240 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
     setRecentFarmers(recent);
   };
 
-  // ── Auto-lookup farmer by code on blur ─────────────────────────────────────
+  // ── Farmer lookup from Central Directory ──────────────────────────────────
+  const findBatchFarmer = useCallback(
+    async (codeToSearch: string, nameToSearch?: string) => {
+      const code = codeToSearch.trim();
+      const name = (nameToSearch !== undefined ? nameToSearch : farmerName).trim();
+      if (!code && !name) return;
+
+      setIsLookingUp(true);
+      setFarmerError('');
+      try {
+        const matches = await lookupFarmersForParchi({
+          farmerCode: code || undefined,
+          name: name || undefined,
+        });
+
+        if (matches.length > 0) {
+          // Check mismatch
+          const codeMatch = code
+            ? matches.find(f => f.farmerCode && f.farmerCode.toLowerCase() === code.toLowerCase())
+            : null;
+
+          if (codeMatch && name && codeMatch.name.trim().toLowerCase() !== name.toLowerCase()) {
+            setMismatchData({
+              enteredName: name,
+              enteredCode: code,
+              existingFarmer: codeMatch,
+            });
+            setShowMismatchModal(true);
+            return;
+          }
+
+          // Show matching farmers (Never automatically select the first result)
+          setMatchingFarmers(matches);
+          setShowSelectionModal(true);
+        } else {
+          setFarmerError('डायरेक्टरी में यह किसान नहीं मिला। कृपया नीचे विवरण भरें या नया किसान जोड़ें।');
+        }
+      } catch {
+        // Ignore
+      } finally {
+        setIsLookingUp(false);
+        setFarmerLookupDone(true);
+      }
+    },
+    [farmerName]
+  );
+
   const handleCodeBlur = useCallback(async () => {
     const code = farmerCode.trim();
     if (!code || farmerLookupDone) return;
+    await findBatchFarmer(code);
+  }, [farmerCode, farmerLookupDone, findBatchFarmer]);
 
-    setIsLookingUp(true);
-    setFarmerError('');
-    try {
-      const tickets: Ticket[] = await getTicketByFarmer_code(code);
-      if (tickets.length > 0) {
-        const uniqueNames = [...new Set(tickets.map((t: Ticket) => t.name))];
-        if (uniqueNames.length === 1) {
-          const found = tickets.find((t: Ticket) => t.name === uniqueNames[0])!;
-          setFarmerName(found.name);
-          setFatherName(found.fatherName);
-          setIsFarmerSectionExpanded(false);
-          await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-        }
+  // ── Select Farmer from Directory Modal ────────────────────────────────────
+  const handleSelectFarmer = async (farmer: Farmer) => {
+    setShowSelectionModal(false);
+    setShowBatchNameSuggestions(false);
+    let current = farmer;
+    const code = farmerCode.trim();
+
+    // B. If selecting an existing farmer without a code, associate entered code
+    if (!current.farmerCode && code) {
+      try {
+        current = await associateFarmerCode(current.id, code);
+      } catch (e: any) {
+        Alert.alert('कोड जोड़ने में त्रुटि', e.message);
       }
-    } catch {
-      // Ignore
-    } finally {
-      setIsLookingUp(false);
-      setFarmerLookupDone(true);
     }
-  }, [farmerCode, farmerLookupDone]);
 
-  const applyRecentFarmer = (farmer: RecentFarmer) => {
-    setFarmerCode(farmer.farmer_code);
-    setFarmerName(farmer.name);
-    setFatherName(farmer.fatherName);
+    setSelectedFarmer(current);
+    setFarmerCode(current.farmerCode || code);
+    setFarmerName(current.name);
+    setFatherName(current.fatherName || '');
     setFarmerLookupDone(true);
     setFarmerError('');
     setIsFarmerSectionExpanded(false);
-    Haptics.selectionAsync();
+    loadDirectoryFarmers();
+    await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     qtyRef.current?.focus();
   };
 
+  // ── Mismatch Modal Handlers ───────────────────────────────────────────────
+  const handleMismatchSelectExisting = () => {
+    if (!mismatchData) return;
+    const { existingFarmer } = mismatchData;
+    setShowMismatchModal(false);
+    handleSelectFarmer(existingFarmer);
+  };
+
+  const handleMismatchUpdateExisting = () => {
+    if (!mismatchData) return;
+    const { existingFarmer } = mismatchData;
+    setShowMismatchModal(false);
+    setEditingFarmer(existingFarmer);
+    setShowRegistrationModal(true);
+  };
+
+  const handleMismatchAddNewWithSameCode = () => {
+    if (!mismatchData) return;
+    const { enteredCode, enteredName } = mismatchData;
+    setShowMismatchModal(false);
+    setEditingFarmer(null);
+    setRegistrationPrefill({
+      code: enteredCode,
+      name: enteredName,
+      fatherName: fatherName || '',
+    });
+    setShowRegistrationModal(true);
+  };
+
+  const handleMismatchCancel = () => {
+    setShowMismatchModal(false);
+    setMismatchData(null);
+  };
+
+  // ── New Farmer Registration Handlers ──────────────────────────────────────
+  const handleOpenNewFarmerRegistration = () => {
+    setShowSelectionModal(false);
+    setShowBatchNameSuggestions(false);
+    setEditingFarmer(null);
+    setRegistrationPrefill({
+      code: farmerCode.trim() || undefined,
+      name: farmerName.trim() || undefined,
+      fatherName: fatherName.trim() || undefined,
+    });
+    setShowRegistrationModal(true);
+  };
+
+  const handleNewFarmerRegistered = (farmer: Farmer) => {
+    setShowRegistrationModal(false);
+    setShowBatchNameSuggestions(false);
+    setEditingFarmer(null);
+    setSelectedFarmer(farmer);
+    setFarmerCode(farmer.farmerCode || farmerCode);
+    setFarmerName(farmer.name);
+    setFatherName(farmer.fatherName || '');
+    setFarmerLookupDone(true);
+    setFarmerError('');
+    setIsFarmerSectionExpanded(false);
+    loadDirectoryFarmers();
+    qtyRef.current?.focus();
+  };
+
+  // ── Cane Owner Handlers for Slips ─────────────────────────────────────────
+  const handleSelectCaneOwner = (farmer: Farmer) => {
+    setSelectedCaneOwnerFarmer(farmer);
+    setOwnerName(farmer.name);
+    setShowOwnerNameSuggestions(false);
+    setShowCaneOwnerPicker(false);
+  };
+
+  const handleNewCaneOwnerRegistered = (farmer: Farmer) => {
+    setShowCaneOwnerRegModal(false);
+    setEditingCaneOwner(null);
+    setEditingCaneOwnerErrors(undefined);
+    setShowOwnerNameSuggestions(false);
+    setSelectedCaneOwnerFarmer(farmer);
+    setOwnerName(farmer.name);
+    loadDirectoryFarmers();
+  };
+
+  const applyRecentFarmer = (farmer: RecentFarmer) => {
+    findBatchFarmer(farmer.farmer_code, farmer.name);
+  };
+
   const handleResetFarmer = () => {
+    setSelectedFarmer(null);
     setFarmerCode('');
     setFarmerName('');
     setFatherName('');
     setFarmerLookupDone(false);
+    setFarmerError('');
     setIsFarmerSectionExpanded(true);
   };
 
-  const validateFarmer = (): boolean => {
-    if (!farmerCode.trim()) {
-      setFarmerError('किसान कोड आवश्यक है।');
-      setIsFarmerSectionExpanded(true);
-      return false;
-    }
+  const validateFarmer = async (): Promise<Farmer | null> => {
     if (!farmerName.trim()) {
-      setFarmerError('किसान का नाम आवश्यक है।');
+      setFarmerError('किसान का नाम आवश्यक है। कृपया सूची से किसान चुनें।');
       setIsFarmerSectionExpanded(true);
-      return false;
+      return null;
     }
-    if (!fatherName.trim()) {
-      setFarmerError('पिता का नाम आवश्यक है।');
+    if (!selectedFarmer) {
+      setFarmerError('कृपया डायरेक्टरी से किसान चुनें या "+ नया किसान जोड़ें" दबाएं। केवल खोज नाम सहेजा नहीं जा सकता।');
       setIsFarmerSectionExpanded(true);
-      return false;
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+      const matches = await lookupFarmersForParchi({
+        farmerCode: farmerCode.trim() || undefined,
+        name: farmerName.trim() || undefined,
+      });
+      if (matches.length > 0) {
+        setMatchingFarmers(matches);
+        setShowSelectionModal(true);
+      } else {
+        handleOpenNewFarmerRegistration();
+      }
+      return null;
     }
+
+    const check = await validateFarmerForParchiSave(selectedFarmer.id, {
+      name: farmerName,
+      fatherName,
+      farmerCode,
+    });
+    if (!check.valid || !check.farmer) {
+      setFarmerError(check.message || 'चयनित किसान की अनिवार्य जानकारी अधूरी है।');
+      setIsFarmerSectionExpanded(true);
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+      Alert.alert(
+        'किसान विवरण अधूरे हैं',
+        check.message || 'कृपया किसान की सभी अनिवार्य जानकारी भरें।',
+        [
+          { text: 'रद्द करें', style: 'cancel' },
+          {
+            text: 'विवरण पूरा करें',
+            onPress: () => {
+              if (check.farmer) {
+                setEditingFarmer(check.farmer);
+                setEditingFarmerErrors(check.fieldErrors);
+                setRegistrationPrefill({
+                  code: farmerCode.trim() || check.farmer.farmerCode,
+                  name: farmerName.trim() || check.farmer.name,
+                  fatherName: fatherName.trim() || check.farmer.fatherName,
+                });
+                setShowRegistrationModal(true);
+              }
+            },
+          },
+        ]
+      );
+      return null;
+    }
+
     setFarmerError('');
-    return true;
+    return check.farmer;
   };
 
   const handleDateChange = (text: string) => {
@@ -181,6 +497,7 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
     setActiveVoiceTarget(null);
   });
   useSpeechRecognitionEvent('result', event => {
+    if (isVoiceMicButtonActive()) return;
     const text = event.results[0]?.transcript ?? '';
     if (!text) return;
 
@@ -188,6 +505,7 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
       const clean = sanitizeName(text);
       setFarmerName(clean);
       setFarmerError('');
+      setShowBatchNameSuggestions(Boolean(clean.trim()));
       setVoiceToast(`नाम: "${clean}"`);
       setTimeout(() => setVoiceToast(null), 3000);
       return;
@@ -270,7 +588,8 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
 
   // ── Add or Update Slip ─────────────────────────────────────────────────────
   const handleAddSlip = async () => {
-    if (!validateFarmer()) return;
+    const validBatchFarmer = await validateFarmer();
+    if (!validBatchFarmer) return;
 
     const dateErr = validateDateForSeason(slipDate);
     if (dateErr) {
@@ -278,15 +597,65 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
       return;
     }
 
-    const caneOwner = ownerType === 'self' ? 'मेरा गन्ना' : ownerName.trim();
     if (!ownerType) {
       Alert.alert('मालिक चुनें', 'कृपया गन्ना मालिक का विकल्प चुनें।');
       return;
     }
-    if (ownerType === 'other' && !ownerName.trim()) {
-      Alert.alert('मालिक का नाम', 'कृपया मालिक का नाम दर्ज करें।');
+    if (ownerType === 'other' && !selectedCaneOwnerFarmer) {
+      Alert.alert(
+        'गन्ना मालिक चुनें',
+        ownerName.trim()
+          ? 'कृपया डायरेक्टरी से गन्ना मालिक चुनें या नया गन्ना मालिक जोड़ें। केवल लिखा गया नाम जोड़ा नहीं जा सकता।'
+          : 'कृपया डायरेक्टरी से गन्ना मालिक चुनें या नया गन्ना मालिक जोड़ें।',
+        [
+          { text: 'रद्द करें', style: 'cancel' },
+          { text: 'डायरेक्टरी से चुनें', onPress: () => setShowCaneOwnerPicker(true) },
+          {
+            text: '+ नया जोड़ें',
+            onPress: () => {
+              setEditingCaneOwner(null);
+              setEditingCaneOwnerErrors(undefined);
+              setShowCaneOwnerRegModal(true);
+            },
+          },
+        ]
+      );
       return;
     }
+
+    let validCaneOwner = selectedCaneOwnerFarmer;
+    if (ownerType === 'other' && selectedCaneOwnerFarmer) {
+      const coCheck = await validateFarmerForParchiSave(selectedCaneOwnerFarmer.id);
+      if (!coCheck.valid || !coCheck.farmer) {
+        Alert.alert(
+          'गन्ना मालिक विवरण अधूरे हैं',
+          coCheck.message || 'कृपया गन्ना मालिक की सभी अनिवार्य जानकारी भरें।',
+          [
+            { text: 'रद्द करें', style: 'cancel' },
+            {
+              text: 'विवरण पूरा करें',
+              onPress: () => {
+                if (coCheck.farmer) {
+                  setEditingCaneOwner(coCheck.farmer);
+                  setEditingCaneOwnerErrors(coCheck.fieldErrors);
+                  setShowCaneOwnerRegModal(true);
+                }
+              },
+            },
+          ]
+        );
+        return;
+      }
+      validCaneOwner = coCheck.farmer;
+    }
+
+    const finalOwner = ownerType === 'self'
+      ? 'मेरा गन्ना'
+      : validCaneOwner!.name;
+
+    const caneOwnerFarmerId = ownerType === 'self'
+      ? (loggedInUserFarmerId || undefined)
+      : validCaneOwner?.id;
 
     const qty = parseFloat(quantity);
     if (!quantity.trim() || isNaN(qty) || qty <= 0) {
@@ -294,10 +663,10 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
       return;
     }
 
-    // Duplicate check
-    const dup = await checkDuplicate(farmerName.trim(), slipDate);
+    // Duplicate check (UUID-aware)
+    const dup = await checkDuplicate(farmerName.trim(), slipDate, undefined, validBatchFarmer.id);
     const alreadyInBatch = stagedSlips.some(
-      s => s.id !== editingSlipId && s.date === slipDate && s.caneOwner === caneOwner
+      s => s.id !== editingSlipId && s.date === slipDate && s.caneOwner === finalOwner
     );
 
     const applyAddOrUpdate = () => {
@@ -308,7 +677,8 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
               ? {
                   ...s,
                   date: slipDate,
-                  caneOwner,
+                  caneOwner: finalOwner,
+                  caneOwnerFarmerId,
                   quantity: quantity.trim(),
                   comment: comment.trim(),
                 }
@@ -322,7 +692,8 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
           {
             id: localId(),
             date: slipDate,
-            caneOwner,
+            caneOwner: finalOwner,
+            caneOwnerFarmerId,
             quantity: quantity.trim(),
             comment: comment.trim(),
           },
@@ -333,9 +704,10 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
       setSlipDate(todayFormatted());
       setOwnerType('self');
       setOwnerName('');
+      setSelectedCaneOwnerFarmer(null);
       setQuantity('');
       setComment('');
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
     };
 
     if (dup || alreadyInBatch) {
@@ -357,9 +729,16 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
     if (slip.caneOwner === 'मेरा गन्ना') {
       setOwnerType('self');
       setOwnerName('');
+      setSelectedCaneOwnerFarmer(null);
     } else {
       setOwnerType('other');
       setOwnerName(slip.caneOwner);
+      if (slip.caneOwnerFarmerId) {
+        getAllFarmers().then(allF => {
+          const found = allF.find(f => f.id === slip.caneOwnerFarmerId);
+          if (found) setSelectedCaneOwnerFarmer(found);
+        }).catch(() => {});
+      }
     }
     setQuantity(slip.quantity);
     setComment(slip.comment || '');
@@ -373,6 +752,7 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
       setEditingSlipId(null);
       setQuantity('');
       setComment('');
+      setSelectedCaneOwnerFarmer(null);
     }
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
   };
@@ -380,7 +760,8 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
   // ── Submit All Staged Slips ────────────────────────────────────────────────
   const handleSubmitAll = async () => {
     if (isSubmitting) return;
-    if (!validateFarmer()) return;
+    const validBatchFarmer = await validateFarmer();
+    if (!validBatchFarmer) return;
     if (stagedSlips.length === 0) {
       Alert.alert('कोई पर्ची नहीं', 'पहले कम से कम एक पर्ची जोड़ें।');
       return;
@@ -388,16 +769,38 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
 
     setIsSubmitting(true);
     try {
-      const savedTickets = await saveBatchTickets({
-        farmer_code: farmerCode.trim(),
-        name: farmerName.trim(),
-        fatherName: fatherName.trim(),
-        slips: stagedSlips.map(s => ({
+      const fid = validBatchFarmer.id;
+
+      const preparedSlips = [];
+      for (const s of stagedSlips) {
+        let coFid = s.caneOwnerFarmerId;
+        if (s.caneOwner === 'मेरा गन्ना') {
+          coFid = loggedInUserFarmerId || undefined;
+        } else {
+          if (!coFid) {
+            throw new Error(`गन्ना मालिक "${s.caneOwner}" डायरेक्टरी से चयनित नहीं है। कृपया पर्ची संपादित करके सही मालिक चुनें।`);
+          }
+          const coCheck = await validateFarmerForParchiSave(coFid);
+          if (!coCheck.valid) {
+            throw new Error(coCheck.message || `गन्ना मालिक "${s.caneOwner}" का विवरण अधूरा है।`);
+          }
+        }
+        preparedSlips.push({
           date: s.date,
           caneOwner: s.caneOwner,
+          caneOwnerFarmerId: coFid,
           quantity: parseFloat(s.quantity),
           comment: s.comment,
-        })),
+        });
+      }
+
+      const savedTickets = await saveBatchTickets({
+        farmer_code: farmerCode.trim() || validBatchFarmer.farmerCode || '',
+        farmerId: fid,
+        parchiFarmerId: fid,
+        name: farmerName.trim(),
+        fatherName: fatherName.trim(),
+        slips: preparedSlips,
       });
 
       if (Array.isArray(savedTickets)) {
@@ -408,6 +811,8 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
       setSavedSuccess(true);
 
       // Reset
+      setSelectedFarmer(null);
+      setSelectedCaneOwnerFarmer(null);
       setFarmerCode('');
       setFarmerName('');
       setFatherName('');
@@ -457,6 +862,7 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
       keyboardShouldPersistTaps="handled"
       automaticallyAdjustKeyboardInsets={Platform.OS === 'ios'}
       showsVerticalScrollIndicator={false}
+      onTouchStart={handleScreenTouchStart}
     >
       {/* Success Notification Banner */}
       {savedSuccess && (
@@ -501,10 +907,14 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
             <View style={styles.verifiedFarmerLeft}>
               <View style={styles.verifiedNameRow}>
                 <Text style={styles.verifiedFarmerName}>{farmerName}</Text>
-                <View style={styles.verifiedBadge}>
-                  <Ionicons name="checkmark-circle" size={12} color="#15803D" />
-                  <Text style={styles.verifiedBadgeText}>सत्यापित</Text>
-                </View>
+                {selectedFarmer ? (
+                  <IdentityStatusBadge status={selectedFarmer.identityStatus} />
+                ) : (
+                  <View style={styles.verifiedBadge}>
+                    <Ionicons name="checkmark-circle" size={12} color="#15803D" />
+                    <Text style={styles.verifiedBadgeText}>सत्यापित</Text>
+                  </View>
+                )}
               </View>
               <Text style={styles.verifiedFatherText}>पिता: {fatherName || '—'}</Text>
             </View>
@@ -519,19 +929,46 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
             <View style={styles.inputRow}>
               <View style={{ flex: 1 }}>
                 <Text style={styles.inputLabel}>किसान कोड</Text>
-                <TextInput
-                  style={styles.inputBox}
-                  value={farmerCode}
-                  onChangeText={v => {
-                    setFarmerCode(sanitizeFarmerCode(v));
-                    setFarmerLookupDone(false);
-                    setFarmerError('');
-                  }}
-                  onBlur={handleCodeBlur}
-                  placeholder="उदा: F-105"
-                  placeholderTextColor="#9CA3AF"
-                  maxLength={20}
-                />
+                <View style={{ position: 'relative', justifyContent: 'center' }}>
+                  <TextInput
+                    style={[styles.inputBox, { paddingRight: 64 }]}
+                    value={farmerCode}
+                    onChangeText={v => {
+                      const cleaned = sanitizeFarmerCode(v);
+                      setFarmerCode(cleaned);
+                      setSelectedFarmer(prev =>
+                        prev && (prev.farmerCode || '').toLowerCase() === cleaned.trim().toLowerCase()
+                          ? prev
+                          : null
+                      );
+                      setFarmerLookupDone(false);
+                      setFarmerError('');
+                    }}
+                    onBlur={handleCodeBlur}
+                    placeholder="उदा: F-105"
+                    placeholderTextColor="#9CA3AF"
+                    maxLength={20}
+                  />
+                  <View style={{ position: 'absolute', right: 6, flexDirection: 'row', alignItems: 'center', gap: 2 }}>
+                    <TouchableOpacity
+                      style={{ padding: 4 }}
+                      onPress={() => findBatchFarmer(farmerCode)}
+                      activeOpacity={0.7}
+                    >
+                      <Ionicons name="search" size={17} color="#15803D" />
+                    </TouchableOpacity>
+                    <VoiceMicButton
+                      variant="compact"
+                      size={14}
+                      onResult={t => {
+                        const code = sanitizeFarmerCode(t);
+                        setFarmerCode(code);
+                        setFarmerLookupDone(false);
+                        setFarmerError('');
+                      }}
+                    />
+                  </View>
+                </View>
                 {isLookingUp && (
                   <View style={styles.lookupRow}>
                     <ActivityIndicator size="small" color="#1B5E20" />
@@ -540,7 +977,10 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
                 )}
               </View>
 
-              <View style={{ flex: 1.5, marginLeft: 10 }}>
+              <View
+                style={{ flex: 1.5, marginLeft: 10 }}
+                onTouchStart={markBatchTouchInside}
+              >
                 <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
                   <Text style={styles.inputLabel}>किसान का नाम</Text>
                   <TouchableOpacity
@@ -548,6 +988,7 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
                       styles.smallFieldMic,
                       isVoiceListening && activeVoiceTarget === 'name' && styles.smallFieldMicActive,
                     ]}
+                    onPressIn={markBatchTouchInside}
                     onPress={() => startVoiceForField('name')}
                     activeOpacity={0.7}
                   >
@@ -562,8 +1003,24 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
                   style={styles.inputBox}
                   value={farmerName}
                   onChangeText={v => {
-                    setFarmerName(sanitizeName(v));
+                    const cleaned = sanitizeName(v);
+                    setFarmerName(cleaned);
+                    setSelectedFarmer(null);
                     setFarmerError('');
+                    setShowBatchNameSuggestions(Boolean(cleaned.trim()));
+                  }}
+                  onFocus={() => {
+                    markBatchTouchInside();
+                    if (farmerName.trim() && !selectedFarmer) {
+                      setShowBatchNameSuggestions(true);
+                    }
+                  }}
+                  onBlur={() => {
+                    setTimeout(() => {
+                      if (!suppressBatchTouchRef.current) {
+                        clearUnselectedBatchInput();
+                      }
+                    }, 160);
                   }}
                   placeholder="नाम दर्ज करें"
                   placeholderTextColor="#9CA3AF"
@@ -571,6 +1028,17 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
                 />
               </View>
             </View>
+
+            <FarmerNameSuggestionList
+              visible={showBatchNameSuggestions}
+              query={farmerName}
+              farmers={allDirectoryFarmers}
+              onInteractionStart={markBatchTouchInside}
+              onSelect={handleSelectFarmer}
+              onAddNew={handleOpenNewFarmerRegistration}
+              onClose={() => clearUnselectedBatchInput()}
+              addNewLabel="+ नया किसान जोड़ें"
+            />
 
             <View style={{ marginTop: 10 }}>
               <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
@@ -604,9 +1072,20 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
             </View>
 
             {!!farmerError && (
-              <View style={styles.errorBox}>
-                <Ionicons name="warning-outline" size={14} color="#DC2626" />
-                <Text style={styles.errorText}>{farmerError}</Text>
+              <View style={[styles.errorBox, { flexDirection: 'column', alignItems: 'flex-start' }]}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                  <Ionicons name="warning-outline" size={14} color="#DC2626" />
+                  <Text style={[styles.errorText, { flex: 1 }]}>{farmerError}</Text>
+                </View>
+                <TouchableOpacity
+                  style={{ marginTop: 6, marginLeft: 20 }}
+                  onPress={handleOpenNewFarmerRegistration}
+                  activeOpacity={0.7}
+                >
+                  <Text style={{ fontSize: 13, fontWeight: '700', color: '#15803D' }}>
+                    + नया किसान पंजीकृत करें
+                  </Text>
+                </TouchableOpacity>
               </View>
             )}
 
@@ -773,7 +1252,14 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
               keyboardType="numeric"
               maxLength={10}
             />
-            <Ionicons name="calendar-outline" size={18} color="#6B7280" />
+            <VoiceMicButton
+              variant="compact"
+              onResult={t => {
+                const parsed = parseVoiceDate(t);
+                if (parsed) setSlipDate(parsed);
+              }}
+            />
+            <Ionicons name="calendar-outline" size={18} color="#6B7280" style={{ marginLeft: 8 }} />
           </View>
         </View>
 
@@ -816,14 +1302,97 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
           </View>
 
           {ownerType === 'other' && (
-            <TextInput
-              style={[styles.inputBox, { marginTop: 8 }]}
-              value={ownerName}
-              onChangeText={v => setOwnerName(sanitizeName(v))}
-              placeholder="मालिक का नाम दर्ज करें"
-              placeholderTextColor="#9CA3AF"
-              maxLength={50}
-            />
+            <View style={{ marginTop: 8 }}>
+              {selectedCaneOwnerFarmer ? (
+                <View style={styles.selectedOwnerCard}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      <Ionicons name="person-circle" size={20} color="#15803D" />
+                      <Text style={styles.selectedOwnerName}>{selectedCaneOwnerFarmer.name}</Text>
+                    </View>
+                    <IdentityStatusBadge status={selectedCaneOwnerFarmer.identityStatus} />
+                  </View>
+                  <View style={styles.selectedOwnerSubRow}>
+                    {Boolean(selectedCaneOwnerFarmer.fatherName) && (
+                      <Text style={styles.selectedOwnerDetail}>पिता: {selectedCaneOwnerFarmer.fatherName}</Text>
+                    )}
+                    {Boolean(selectedCaneOwnerFarmer.farmerCode) && (
+                      <Text style={styles.selectedOwnerDetail}>कोड: #{selectedCaneOwnerFarmer.farmerCode}</Text>
+                    )}
+                  </View>
+                  <TouchableOpacity
+                    style={styles.changeOwnerBtn}
+                    onPress={() => setShowCaneOwnerPicker(true)}
+                    activeOpacity={0.8}
+                  >
+                    <Ionicons name="swap-horizontal" size={13} color="#15803D" />
+                    <Text style={styles.changeOwnerBtnText}>दूसरा मालिक चुनें</Text>
+                  </TouchableOpacity>
+                </View>
+              ) : (
+                <>
+                  <TouchableOpacity
+                    style={styles.pickOwnerBtn}
+                    onPress={() => setShowCaneOwnerPicker(true)}
+                    activeOpacity={0.8}
+                  >
+                    <Ionicons name="people-circle-outline" size={18} color="#15803D" />
+                    <Text style={styles.pickOwnerBtnText}>डायरेक्टरी से गन्ना मालिक चुनें</Text>
+                  </TouchableOpacity>
+
+                  <View
+                    style={{ flexDirection: 'row', alignItems: 'center', marginTop: 8, gap: 6 }}
+                    onTouchStart={markOwnerTouchInside}
+                  >
+                    <TextInput
+                      style={[styles.inputBox, { flex: 1 }]}
+                      value={ownerName}
+                      onChangeText={v => {
+                        const cleaned = sanitizeName(v);
+                        setOwnerName(cleaned);
+                        setShowOwnerNameSuggestions(Boolean(cleaned.trim()));
+                      }}
+                      onFocus={() => {
+                        markOwnerTouchInside();
+                        if (ownerName.trim()) setShowOwnerNameSuggestions(true);
+                      }}
+                      onBlur={() => {
+                        setTimeout(() => {
+                          if (!suppressOwnerTouchRef.current) {
+                            clearUnselectedOwnerInput();
+                          }
+                        }, 160);
+                      }}
+                      placeholder="या मालिक का नाम लिखें"
+                      placeholderTextColor="#9CA3AF"
+                      maxLength={50}
+                    />
+                    <VoiceMicButton
+                      onPressIn={markOwnerTouchInside}
+                      onResult={t => {
+                        const cleaned = sanitizeName(t);
+                        setOwnerName(cleaned);
+                        setShowOwnerNameSuggestions(Boolean(cleaned.trim()));
+                      }}
+                    />
+                  </View>
+
+                  <FarmerNameSuggestionList
+                    visible={showOwnerNameSuggestions}
+                    query={ownerName}
+                    farmers={allDirectoryFarmers}
+                    onInteractionStart={markOwnerTouchInside}
+                    onSelect={handleSelectCaneOwner}
+                    onAddNew={() => {
+                      setShowOwnerNameSuggestions(false);
+                      setShowCaneOwnerRegModal(true);
+                    }}
+                    onClose={() => clearUnselectedOwnerInput()}
+                    addNewLabel="+ नया गन्ना मालिक जोड़ें"
+                  />
+                </>
+              )}
+            </View>
           )}
         </View>
 
@@ -842,6 +1411,14 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
               maxLength={8}
             />
             <Text style={styles.qtyUnitSuffix}>क्विंटल</Text>
+            <VoiceMicButton
+              variant="compact"
+              style={{ marginLeft: 8 }}
+              onResult={t => {
+                const num = parseVoiceNumber(t);
+                if (num) setQuantity(sanitizeQuantity(num));
+              }}
+            />
           </View>
         </View>
 
@@ -960,6 +1537,76 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
           </View>
         </View>
       )}
+
+      {/* ── 1. Header Farmer Selection Modal ── */}
+      <FarmerSelectionModal
+        visible={showSelectionModal}
+        farmers={matchingFarmers}
+        searchedCode={farmerCode}
+        searchedName={farmerName}
+        onSelect={handleSelectFarmer}
+        onAddNew={handleOpenNewFarmerRegistration}
+        onClose={() => setShowSelectionModal(false)}
+      />
+
+      {/* ── 2. Farmer Name/Code Mismatch Modal ── */}
+      {mismatchData && (
+        <FarmerMismatchModal
+          visible={showMismatchModal}
+          enteredName={mismatchData.enteredName}
+          enteredCode={mismatchData.enteredCode}
+          existingFarmer={mismatchData.existingFarmer}
+          onSelectExistingAndCorrectParchi={handleMismatchSelectExisting}
+          onUpdateExistingFarmer={handleMismatchUpdateExisting}
+          onAddNewFarmerWithSameCode={handleMismatchAddNewWithSameCode}
+          onCancel={handleMismatchCancel}
+        />
+      )}
+
+      {/* ── 3. Farmer Registration / Edit Modal ── */}
+      <FarmerRegistrationModal
+        visible={showRegistrationModal}
+        prefillCode={registrationPrefill.code}
+        prefillName={registrationPrefill.name}
+        prefillFatherName={registrationPrefill.fatherName}
+        existingFarmerToEdit={editingFarmer}
+        initialErrors={editingFarmerErrors}
+        onSuccess={handleNewFarmerRegistered}
+        onClose={() => {
+          setShowRegistrationModal(false);
+          setEditingFarmer(null);
+          setEditingFarmerErrors(undefined);
+        }}
+      />
+
+      {/* ── 4. Cane Owner Picker Modal ── */}
+      <CaneOwnerPickerModal
+        visible={showCaneOwnerPicker}
+        initialSearchQuery={ownerName.trim()}
+        onSelect={handleSelectCaneOwner}
+        onAddNew={() => {
+          setShowCaneOwnerPicker(false);
+          setEditingCaneOwner(null);
+          setEditingCaneOwnerErrors(undefined);
+          setShowCaneOwnerRegModal(true);
+        }}
+        onClose={() => setShowCaneOwnerPicker(false)}
+      />
+
+      {/* ── 5. Cane Owner Registration Modal ── */}
+      <FarmerRegistrationModal
+        visible={showCaneOwnerRegModal}
+        prefillName={ownerName.trim() || undefined}
+        existingFarmerToEdit={editingCaneOwner}
+        initialErrors={editingCaneOwnerErrors}
+        isCaneOwnerMode={true}
+        onSuccess={handleNewCaneOwnerRegistered}
+        onClose={() => {
+          setShowCaneOwnerRegModal(false);
+          setEditingCaneOwner(null);
+          setEditingCaneOwnerErrors(undefined);
+        }}
+      />
     </ScrollView>
   );
 }
@@ -1582,5 +2229,55 @@ const styles = StyleSheet.create({
   },
   smallFieldMicActive: {
     backgroundColor: '#15803D',
+  },
+  selectedOwnerCard: {
+    backgroundColor: '#F0FDF4',
+    borderWidth: 1,
+    borderColor: '#BBF7D0',
+    borderRadius: 12,
+    padding: 12,
+  },
+  selectedOwnerName: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#15803D',
+  },
+  selectedOwnerSubRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    marginTop: 4,
+  },
+  selectedOwnerDetail: {
+    fontSize: 12,
+    color: '#4B5563',
+  },
+  changeOwnerBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    marginTop: 8,
+    alignSelf: 'flex-start',
+  },
+  changeOwnerBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#15803D',
+  },
+  pickOwnerBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    backgroundColor: '#F0FDF4',
+    borderWidth: 1,
+    borderColor: '#86EFAC',
+    borderRadius: 10,
+    paddingVertical: 10,
+  },
+  pickOwnerBtnText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#15803D',
   },
 });

@@ -139,9 +139,14 @@ export default function BackupRestoreScreen(): React.ReactElement {
             await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
             const res: RestoreResult = await restoreFromDrive(settings.driveFileId!, restoreMode);
             await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+            const farmersMsg = res.farmersRestored
+              ? `\n👥 ${res.farmersRestored} किसान डायरेक्टरी में सुरक्षित जुड़े।`
+              : res.migratedAfterRestore
+              ? '\n👥 पुराने रिकॉर्ड्स का केंद्रीय किसान डायरेक्टरी में सुरक्षित माइग्रेशन हुआ।'
+              : '';
             Alert.alert(
               'डेटा पुनर्स्थापना पूर्ण',
-              `✅ ${res.addedCount} नई पर्चियां जोड़ी गईं।\n${res.updatedCount} अपडेट हुईं।\n${res.skippedCount} पहले से मौजूद थीं।`
+              `✅ ${res.addedCount} नई पर्चियां जोड़ी गईं।\n${res.updatedCount} अपडेट हुईं।\n${res.skippedCount} पहले से मौजूद थीं।${farmersMsg}`
             );
           } catch (err: any) {
             console.error('[BACKUP] Restore error:', err);
@@ -178,9 +183,14 @@ export default function BackupRestoreScreen(): React.ReactElement {
       const res = await importBackupFromFile(restoreMode);
       if (!res) return; // User cancelled
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      const farmersMsg = res.farmersRestored
+        ? `\n👥 ${res.farmersRestored} किसान डायरेक्टरी में सुरक्षित जुड़े।`
+        : res.migratedAfterRestore
+        ? '\n👥 पुराने रिकॉर्ड्स का केंद्रीय किसान डायरेक्टरी में सुरक्षित माइग्रेशन हुआ।'
+        : '';
       Alert.alert(
         'फ़ाइल से पुनर्स्थापना पूर्ण',
-        `✅ ${res.addedCount} नई पर्चियां सुरक्षित दर्ज हुईं।\n${res.skippedCount} डुप्लिकेट पर्चियां छोड़ी गईं।`
+        `✅ ${res.addedCount} नई पर्चियां सुरक्षित दर्ज हुईं।\n${res.skippedCount} डुप्लिकेट पर्चियां छोड़ी गईं।${farmersMsg}`
       );
     } catch (e: any) {
       Alert.alert('पुनर्स्थापना त्रुटि', e?.message || 'फ़ाइल से डेटा नहीं लाया जा सका।');
