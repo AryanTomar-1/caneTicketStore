@@ -1,39 +1,50 @@
 // ─── components/ProfileSidebar.tsx ───────────────────────────────────────────
-// Slide-in sidebar from the right showing:
+// Slide-in sidebar matching Smart Kissan nature-inspired green design system:
 //  - Backup status (enabled/disabled/syncing/failed/auth_required)
-//  - Last backup time
+//  - Clean Hindi messages & status indicators
 //  - Start Backup / Backup Settings
 //  - Sync Now
 //  - Restore Backup
 //  - Disconnect Google Account
-//  - Settings (placeholder)
+//  - Rate & Payment Settings
 
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef } from 'react';
 import {
-  View, Text, StyleSheet, TouchableOpacity, Modal, Animated,
-  ScrollView, ActivityIndicator, Alert, Share,
-} from "react-native";
-import { Ionicons } from "@expo/vector-icons";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { useBackup } from "../context/BackupContext";
-import BackupSetupScreen from "../app/backup-setup";
-import { restoreFromDrive, getFriendlyBackupErrorMessage } from "../backup/BackupService";
-import { formatDateTime } from "../utils/storage";
-import { RestoreResult } from "../backup/BackupTypes";
+  View,
+  Text,
+  StyleSheet,
+  TouchableOpacity,
+  Modal,
+  Animated,
+  ScrollView,
+  ActivityIndicator,
+  Alert,
+  Share,
+} from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useRouter } from 'expo-router';
+import * as Haptics from 'expo-haptics';
+import { useBackup } from '../context/BackupContext';
+import BackupSetupScreen from '../app/backup-setup';
+import { restoreFromDrive, getFriendlyBackupErrorMessage } from '../backup/BackupService';
+import { formatDateTime } from '../utils/storage';
+import { RestoreResult } from '../backup/BackupTypes';
 
 interface Props {
   visible: boolean;
   onClose: () => void;
-  onDataRestored?: () => void;  // callback to refresh data in parent
+  onDataRestored?: () => void;
 }
 
 export default function ProfileSidebar({ visible, onClose, onDataRestored }: Props) {
   const insets = useSafeAreaInsets();
-  const { settings, syncState, isLoading, syncNow, disconnect, refreshSettings } = useBackup();
+  const router = useRouter();
+  const { settings, syncState, syncNow, disconnect, refreshSettings } = useBackup();
   const slideAnim = useRef(new Animated.Value(350)).current;
   const [showSetupScreen, setShowSetupScreen] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
-  const [syncMsg, setSyncMsg] = useState("");
+  const [syncMsg, setSyncMsg] = useState('');
   const [isRestoring, setIsRestoring] = useState(false);
 
   useEffect(() => {
@@ -56,52 +67,56 @@ export default function ProfileSidebar({ visible, onClose, onDataRestored }: Pro
   // ── Sync Now ──────────────────────────────────────────────────────────────
   const handleSyncNow = async () => {
     setIsSyncing(true);
-    setSyncMsg("Sync ho raha hai...");
+    setSyncMsg('सिंक हो रहा है...');
     try {
+      await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
       const result = await syncNow();
       if (result?.success) {
-        setSyncMsg(`✅ Backup complete. ${result.syncedCount} records synced.`);
-      } else if (result?.error === "AUTH_REQUIRED") {
-        setSyncMsg("Google account ko dobara connect karein.");
+        await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        setSyncMsg(`✅ बैकअप पूरा हुआ। ${result.syncedCount} रिकॉर्ड सुरक्षित हुए।`);
+      } else if (result?.error === 'AUTH_REQUIRED') {
+        setSyncMsg('Google खाता दोबारा कनेक्ट करें।');
       } else if (result === null) {
-        setSyncMsg("✅ Aapka data already up to date hai.");
+        setSyncMsg('✅ आपका डेटा पूर्णतः सुरक्षित और अपडेट है।');
       } else {
-        setSyncMsg("Backup abhi nahi ho paya. Baad me dobara try hoga.");
+        setSyncMsg('सिंक अभी नहीं हो पाया। इंटरनेट आने पर पुनः प्रयास होगा।');
       }
     } catch (err: any) {
-      console.error("[BACKUP] SyncNow error:", err);
+      console.error('[BACKUP] SyncNow error:', err);
       setSyncMsg(getFriendlyBackupErrorMessage(err));
     } finally {
       setIsSyncing(false);
-      setTimeout(() => setSyncMsg(""), 4000);
+      setTimeout(() => setSyncMsg(''), 4000);
     }
   };
 
   // ── Restore ────────────────────────────────────────────────────────────────
   const handleRestore = () => {
     if (!settings.driveFileId) {
-      Alert.alert("Backup Nahi Mila", "Koi backup available nahi hai restore karne ke liye.");
+      Alert.alert('बैकअप नहीं मिला', 'Google Drive में कोई बैकअप उपलब्ध नहीं है।');
       return;
     }
     Alert.alert(
-      "Restore Backup",
-      "Restore karne par backup ka data aapke app me add/restore kiya jayega. Duplicate records nahi judenge. Kya aap continue karna chahte hain?",
+      'बैकअप रीस्टोर करें',
+      'रीस्टोर करने पर बैकअप का डेटा आपके ऐप में सुरक्षित जुड़ जाएगा। कोई रिकॉर्ड नहीं मिटेगा। क्या आप जारी रखना चाहते हैं?',
       [
-        { text: "Cancel", style: "cancel" },
+        { text: 'रद्द करें', style: 'cancel' },
         {
-          text: "Restore Karein",
+          text: 'रीस्टोर करें',
           onPress: async () => {
             setIsRestoring(true);
             try {
-              const result: RestoreResult = await restoreFromDrive(settings.driveFileId!, "merge");
+              await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+              const result: RestoreResult = await restoreFromDrive(settings.driveFileId!, 'merge');
+              await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
               Alert.alert(
-                "Restore Complete",
-                `✅ ${result.addedCount} nayi parichiyaan add hui.\n${result.updatedCount} update hui.\n${result.skippedCount} skip ki gain (already exist thi).`
+                'रीस्टोर पूरा हुआ',
+                `✅ ${result.addedCount} नई पर्चियां जोड़ी गईं।\n${result.updatedCount} अपडेट हुईं।\n${result.skippedCount} पहले से मौजूद थीं।`
               );
               onDataRestored?.();
             } catch (err: any) {
-              console.error("[BACKUP] Restore error:", err);
-              Alert.alert("Restore Nahi Hua", getFriendlyBackupErrorMessage(err));
+              console.error('[BACKUP] Restore error:', err);
+              Alert.alert('रीस्टोर त्रुटि', getFriendlyBackupErrorMessage(err));
             } finally {
               setIsRestoring(false);
             }
@@ -114,16 +129,17 @@ export default function ProfileSidebar({ visible, onClose, onDataRestored }: Pro
   // ── Disconnect ─────────────────────────────────────────────────────────────
   const handleDisconnect = () => {
     Alert.alert(
-      "Google Account Disconnect Karein?",
-      "Backup disable ho jayega. Aapka local data safe rahega. Kya aap sure hain?",
+      'Google खाता हटाएं?',
+      'Google Drive बैकअप बंद हो जाएगा। आपका स्थानीय फ़ोन डेटा सुरक्षित रहेगा। क्या आप वाकई हटाना चाहते हैं?',
       [
-        { text: "Cancel", style: "cancel" },
+        { text: 'रद्द करें', style: 'cancel' },
         {
-          text: "Disconnect",
-          style: "destructive",
+          text: 'हटाएं',
+          style: 'destructive',
           onPress: async () => {
             await disconnect();
             await refreshSettings();
+            await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
           },
         },
       ]
@@ -132,14 +148,59 @@ export default function ProfileSidebar({ visible, onClose, onDataRestored }: Pro
 
   // ── Status Display ─────────────────────────────────────────────────────────
   const getStatusConfig = () => {
-    if (!settings.enabled) return { icon: "cloud-offline-outline", color: "#64748b", label: "Backup: Off", sublabel: "Aapka data local phone me hai sirf." };
+    if (!settings.enabled) {
+      return {
+        icon: 'cloud-offline-outline',
+        color: '#64748B',
+        label: 'बैकअप: बंद',
+        sublabel: 'डेटा केवल फोन में सुरक्षित है',
+      };
+    }
     switch (syncState.status) {
-      case "syncing": return { icon: "cloud-upload-outline", color: "#f0a500", label: "Backup: Syncing...", sublabel: `${syncState.pendingCount} records upload ho rahe hain` };
-      case "pending": return { icon: "cloud-outline", color: "#06b6d4", label: "Backup: Pending", sublabel: `${syncState.pendingCount} records backup ke liye pending hain` };
-      case "failed": return { icon: "cloud-offline-outline", color: "#ef4444", label: "Backup: Failed", sublabel: "Backup abhi nahi ho paya. Retry karein." };
-      case "auth_required": return { icon: "key-outline", color: "#f0a500", label: "Re-connect Zaroori", sublabel: "Google account ko dobara connect karein" };
-      case "idle": return { icon: "cloud-done-outline", color: "#22c55e", label: "Backup: On ✅", sublabel: settings.lastBackupAt ? `Last: ${formatDateTime(settings.lastBackupAt)}` : "Active" };
-      default: return { icon: "cloud-outline", color: "#94a3b8", label: "Backup: Checking...", sublabel: "" };
+      case 'syncing':
+        return {
+          icon: 'cloud-upload-outline',
+          color: '#D97706',
+          label: 'सिंक हो रहा है...',
+          sublabel: `${syncState.pendingCount} रिकॉर्ड अपलोड हो रहे हैं`,
+        };
+      case 'pending':
+        return {
+          icon: 'cloud-outline',
+          color: '#0284C7',
+          label: 'सिंक बाकी है',
+          sublabel: `${syncState.pendingCount} पर्चियां बैकअप के लिए बाकी हैं`,
+        };
+      case 'failed':
+        return {
+          icon: 'cloud-offline-outline',
+          color: '#DC2626',
+          label: 'सिंक विफल',
+          sublabel: 'बैकअप नहीं हो सका। पुनः प्रयास करें।',
+        };
+      case 'auth_required':
+        return {
+          icon: 'key-outline',
+          color: '#D97706',
+          label: 'लॉगिन आवश्यक',
+          sublabel: 'Google खाता दोबारा कनेक्ट करें',
+        };
+      case 'idle':
+        return {
+          icon: 'cloud-done-outline',
+          color: '#16A34A',
+          label: 'डेटा सुरक्षित ✅',
+          sublabel: settings.lastBackupAt
+            ? `अंतिम सिंक: ${formatDateTime(settings.lastBackupAt)}`
+            : 'सक्रिय',
+        };
+      default:
+        return {
+          icon: 'cloud-outline',
+          color: '#94A3B8',
+          label: 'जांच जारी है...',
+          sublabel: '',
+        };
     }
   };
 
@@ -171,14 +232,27 @@ export default function ProfileSidebar({ visible, onClose, onDataRestored }: Pro
       {showSetupScreen ? (
         <View style={styles.setupOverlay}>
           <View style={[styles.setupHeader, { paddingTop: Math.max(insets.top, 16) }]}>
-            <TouchableOpacity onPress={() => setShowSetupScreen(false)} style={styles.backBtn}>
-              <Ionicons name="arrow-back" size={22} color="#f8fafc" />
-              <Text style={styles.backBtnText}>Back</Text>
+            <TouchableOpacity
+              onPress={() => {
+                setShowSetupScreen(false);
+                onClose();
+              }}
+              style={styles.backBtn}
+            >
+              <Ionicons name="arrow-back" size={22} color="#FFFFFF" />
+              <Text style={styles.backBtnText}>वापस जाएं</Text>
             </TouchableOpacity>
           </View>
           <BackupSetupScreen
-            onComplete={() => { setShowSetupScreen(false); refreshSettings(); }}
-            onDismiss={() => setShowSetupScreen(false)}
+            onComplete={() => {
+              setShowSetupScreen(false);
+              refreshSettings();
+              onClose();
+            }}
+            onDismiss={() => {
+              setShowSetupScreen(false);
+              onClose();
+            }}
             showSkip={false}
           />
         </View>
@@ -191,72 +265,117 @@ export default function ProfileSidebar({ visible, onClose, onDataRestored }: Pro
           <Animated.View
             style={[
               styles.sidebar,
-              { paddingTop: Math.max(insets.top, 24), transform: [{ translateX: slideAnim }] },
+              { paddingTop: Math.max(insets.top, 20), transform: [{ translateX: slideAnim }] },
             ]}
           >
             <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.sidebarContent}>
               {/* Close + Title */}
               <View style={styles.sidebarHeader}>
                 <View style={styles.sidebarTitleRow}>
-                  <Ionicons name="person-circle-outline" size={28} color="#f0a500" />
-                  <Text style={styles.sidebarTitle}>Profile</Text>
+                  <View style={styles.sidebarTitleIconCircle}>
+                    <Ionicons name="person" size={16} color="#FFFFFF" />
+                  </View>
+                  <Text style={styles.sidebarTitle}>किसान प्रोफाइल</Text>
                 </View>
-                <TouchableOpacity onPress={onClose} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
-                  <Ionicons name="close" size={22} color="#94a3b8" />
+                <TouchableOpacity
+                  onPress={onClose}
+                  style={styles.closeBtn}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                >
+                  <Ionicons name="close" size={20} color="#64748B" />
                 </TouchableOpacity>
               </View>
 
-              {/* Google Account Info */}
-              {settings.enabled && settings.googleEmail && (
-                <View style={styles.accountCard}>
-                  <View style={styles.accountAvatarCircle}>
-                    <Text style={styles.accountAvatarText}>
-                      {settings.googleEmail.charAt(0).toUpperCase()}
-                    </Text>
-                  </View>
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.accountEmail} numberOfLines={1}>{settings.googleEmail}</Text>
-                    <Text style={styles.accountSubtext}>Google Account</Text>
-                  </View>
+              {/* View Full Profile Card */}
+              <TouchableOpacity
+                style={styles.fullProfileBtn}
+                onPress={() => {
+                  onClose();
+                  router.push('/(tabs)/profile' as any);
+                }}
+                activeOpacity={0.8}
+              >
+                <View style={styles.accountAvatarCircle}>
+                  <Text style={styles.accountAvatarText}>
+                    {settings.googleEmail ? settings.googleEmail.charAt(0).toUpperCase() : 'कि'}
+                  </Text>
                 </View>
-              )}
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.accountEmail} numberOfLines={1}>
+                    {settings.googleEmail || 'किसान प्रोफाइल देखें'}
+                  </Text>
+                  <Text style={styles.accountSubtext}>प्रोफाइल व सेटिंग्स खोलें ›</Text>
+                </View>
+              </TouchableOpacity>
 
               {/* Divider */}
               <View style={styles.divider} />
 
               {/* Backup Section */}
-              <Text style={styles.sectionLabel}>☁ Backup & Restore</Text>
+              <Text style={styles.sectionLabel}>☁️ बैकअप और रीस्टोर</Text>
 
               {/* Status Card */}
               <View style={styles.statusCard}>
                 <View style={styles.statusRow}>
                   <Ionicons name={statusConfig.icon as any} size={22} color={statusConfig.color} />
                   <View style={{ flex: 1 }}>
-                    <Text style={[styles.statusLabel, { color: statusConfig.color }]}>{statusConfig.label}</Text>
+                    <Text style={[styles.statusLabel, { color: statusConfig.color }]}>
+                      {statusConfig.label}
+                    </Text>
                     {statusConfig.sublabel ? (
                       <Text style={styles.statusSublabel}>{statusConfig.sublabel}</Text>
                     ) : null}
                   </View>
                 </View>
                 {syncState.failedCount > 0 && (
-                  <Text style={styles.failedHint}>⚠️ {syncState.failedCount} records backup nahi ho sakey</Text>
+                  <Text style={styles.failedHint}>
+                    ⚠️ {syncState.failedCount} रिकॉर्ड सुरक्षित नहीं हुए
+                  </Text>
                 )}
                 {syncMsg ? <Text style={styles.syncMsgText}>{syncMsg}</Text> : null}
               </View>
 
+              {/* Open Dedicated Backup & Restore Screen */}
+              <TouchableOpacity
+                style={styles.actionBtnHighlight}
+                onPress={() => {
+                  onClose();
+                  router.push('/backup-restore' as any);
+                }}
+                activeOpacity={0.8}
+              >
+                <Ionicons name="cloud-done-outline" size={18} color="#15803D" />
+                <Text style={styles.actionBtnHighlightText}>बैकअप और रीस्टोर स्क्रीन</Text>
+                <Ionicons name="chevron-forward" size={16} color="#15803D" />
+              </TouchableOpacity>
+
               {/* Action Buttons */}
               {!settings.enabled ? (
-                <TouchableOpacity style={styles.actionBtn} onPress={() => setShowSetupScreen(true)} activeOpacity={0.8}>
-                  <Ionicons name="cloud-upload-outline" size={18} color="#f0a500" />
-                  <Text style={styles.actionBtnText}>Start Backup</Text>
-                  <Ionicons name="chevron-forward" size={16} color="#64748b" />
+                <TouchableOpacity
+                  style={styles.actionBtn}
+                  onPress={() => {
+                    onClose();
+                    router.push('/backup-setup' as any);
+                  }}
+                  activeOpacity={0.8}
+                >
+                  <Ionicons name="cloud-upload-outline" size={18} color="#15803D" />
+                  <Text style={styles.actionBtnText}>बैकअप चालू करें</Text>
+                  <Ionicons name="chevron-forward" size={16} color="#94A3B8" />
                 </TouchableOpacity>
               ) : (
                 <>
-                  <TouchableOpacity style={styles.actionBtn} onPress={() => setShowSetupScreen(true)} activeOpacity={0.8}>
-                    <Ionicons name="settings-outline" size={18} color="#a855f7" />
-                    <Text style={styles.actionBtnText}>Backup Settings</Text>
-                    <Ionicons name="chevron-forward" size={16} color="#64748b" />
+                  <TouchableOpacity
+                    style={styles.actionBtn}
+                    onPress={() => {
+                      onClose();
+                      router.push('/backup-setup' as any);
+                    }}
+                    activeOpacity={0.8}
+                  >
+                    <Ionicons name="settings-outline" size={18} color="#15803D" />
+                    <Text style={styles.actionBtnText}>बैकअप सेटिंग्स</Text>
+                    <Ionicons name="chevron-forward" size={16} color="#94A3B8" />
                   </TouchableOpacity>
 
                   <TouchableOpacity
@@ -266,12 +385,12 @@ export default function ProfileSidebar({ visible, onClose, onDataRestored }: Pro
                     disabled={isSyncing}
                   >
                     {isSyncing ? (
-                      <ActivityIndicator size="small" color="#06b6d4" />
+                      <ActivityIndicator size="small" color="#15803D" />
                     ) : (
-                      <Ionicons name="sync-outline" size={18} color="#06b6d4" />
+                      <Ionicons name="sync-outline" size={18} color="#15803D" />
                     )}
-                    <Text style={styles.actionBtnText}>Sync Now</Text>
-                    <Ionicons name="chevron-forward" size={16} color="#64748b" />
+                    <Text style={styles.actionBtnText}>अभी सिंक करें</Text>
+                    <Ionicons name="chevron-forward" size={16} color="#94A3B8" />
                   </TouchableOpacity>
                 </>
               )}
@@ -284,21 +403,25 @@ export default function ProfileSidebar({ visible, onClose, onDataRestored }: Pro
                 disabled={isRestoring}
               >
                 {isRestoring ? (
-                  <ActivityIndicator size="small" color="#22c55e" />
+                  <ActivityIndicator size="small" color="#15803D" />
                 ) : (
-                  <Ionicons name="download-outline" size={18} color="#22c55e" />
+                  <Ionicons name="download-outline" size={18} color="#15803D" />
                 )}
-                <Text style={styles.actionBtnText}>Restore Backup</Text>
-                <Ionicons name="chevron-forward" size={16} color="#64748b" />
+                <Text style={styles.actionBtnText}>बैकअप रीस्टोर करें</Text>
+                <Ionicons name="chevron-forward" size={16} color="#94A3B8" />
               </TouchableOpacity>
 
               {/* Disconnect */}
               {settings.enabled && (
                 <>
                   <View style={styles.divider} />
-                  <TouchableOpacity style={styles.disconnectBtn} onPress={handleDisconnect} activeOpacity={0.7}>
-                    <Ionicons name="log-out-outline" size={18} color="#ef4444" />
-                    <Text style={styles.disconnectText}>Google Account Disconnect Karein</Text>
+                  <TouchableOpacity
+                    style={styles.disconnectBtn}
+                    onPress={handleDisconnect}
+                    activeOpacity={0.7}
+                  >
+                    <Ionicons name="log-out-outline" size={18} color="#DC2626" />
+                    <Text style={styles.disconnectText}>Google खाता हटाएं</Text>
                   </TouchableOpacity>
                 </>
               )}
@@ -306,20 +429,26 @@ export default function ProfileSidebar({ visible, onClose, onDataRestored }: Pro
               {/* Share App with other farmers */}
               <View style={styles.divider} />
               <TouchableOpacity style={styles.actionBtn} onPress={handleShareApp} activeOpacity={0.8}>
-                <Ionicons name="share-social-outline" size={18} color="#22c55e" />
+                <Ionicons name="share-social-outline" size={18} color="#15803D" />
                 <Text style={styles.actionBtnText}>किसान भाइयों को शेयर करें</Text>
-                <Ionicons name="chevron-forward" size={16} color="#64748b" />
+                <Ionicons name="chevron-forward" size={16} color="#94A3B8" />
               </TouchableOpacity>
 
-              {/* Divider */}
+              {/* Settings Section */}
               <View style={styles.divider} />
-
-              {/* Settings (placeholder) */}
-              <Text style={styles.sectionLabel}>⚙ Settings</Text>
-              <View style={styles.placeholderCard}>
-                <Ionicons name="settings-outline" size={18} color="#475569" />
-                <Text style={styles.placeholderText}>App settings coming soon</Text>
-              </View>
+              <Text style={styles.sectionLabel}>⚙️ सेटिंग्स</Text>
+              <TouchableOpacity
+                style={styles.actionBtn}
+                onPress={() => {
+                  onClose();
+                  router.push('/rate-payment-settings' as any);
+                }}
+                activeOpacity={0.8}
+              >
+                <Ionicons name="cash-outline" size={18} color="#15803D" />
+                <Text style={styles.actionBtnText}>रेट और भुगतान सेटिंग्स</Text>
+                <Ionicons name="chevron-forward" size={16} color="#94A3B8" />
+              </TouchableOpacity>
             </ScrollView>
           </Animated.View>
         </>
@@ -331,68 +460,213 @@ export default function ProfileSidebar({ visible, onClose, onDataRestored }: Pro
 // ─── Styles ───────────────────────────────────────────────────────────────────
 
 const styles = StyleSheet.create({
-  backdrop: { ...StyleSheet.absoluteFillObject, backgroundColor: "rgba(0,0,0,0.6)" },
-  sidebar: {
-    position: "absolute", right: 0, top: 0, bottom: 0,
-    width: 310, backgroundColor: "#10102a",
-    borderLeftWidth: 1, borderLeftColor: "#1e1e40",
-    shadowColor: "#000", shadowOpacity: 0.5, shadowRadius: 20, elevation: 20,
+  backdrop: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: 'rgba(0,0,0,0.5)',
   },
-  sidebarContent: { paddingHorizontal: 20, paddingBottom: 40 },
-  sidebarHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 20 },
-  sidebarTitleRow: { flexDirection: "row", alignItems: "center", gap: 10 },
-  sidebarTitle: { color: "#f8fafc", fontSize: 20, fontWeight: "800" },
-  accountCard: {
-    flexDirection: "row", alignItems: "center", gap: 12,
-    backgroundColor: "#1a1a2e", borderRadius: 12, padding: 12, marginBottom: 4,
+  sidebar: {
+    position: 'absolute',
+    right: 0,
+    top: 0,
+    bottom: 0,
+    width: 310,
+    backgroundColor: '#FFFFFF',
+    borderLeftWidth: 1,
+    borderLeftColor: '#E2E8F0',
+    shadowColor: '#000',
+    shadowOpacity: 0.12,
+    shadowRadius: 16,
+    elevation: 20,
+  },
+  sidebarContent: {
+    paddingHorizontal: 18,
+    paddingBottom: 40,
+  },
+  sidebarHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 16,
+    paddingBottom: 14,
+    borderBottomWidth: 1,
+    borderBottomColor: '#F1F5F9',
+  },
+  sidebarTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  sidebarTitleIconCircle: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    backgroundColor: '#15803D',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  sidebarTitle: {
+    color: '#0F172A',
+    fontSize: 18,
+    fontWeight: '800',
+  },
+  closeBtn: {
+    padding: 4,
+    borderRadius: 8,
+    backgroundColor: '#F1F5F9',
+  },
+  fullProfileBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    backgroundColor: '#F8FAF6',
+    borderRadius: 14,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    marginBottom: 4,
   },
   accountAvatarCircle: {
-    width: 40, height: 40, borderRadius: 20,
-    backgroundColor: "rgba(240,165,0,0.18)",
-    alignItems: "center", justifyContent: "center",
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    backgroundColor: '#DCFCE7',
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 1,
+    borderColor: '#BBF7D0',
   },
-  accountAvatarText: { color: "#f0a500", fontSize: 18, fontWeight: "800" },
-  accountEmail: { color: "#f8fafc", fontSize: 13, fontWeight: "700" },
-  accountSubtext: { color: "#64748b", fontSize: 12, marginTop: 2 },
-  divider: { height: 1, backgroundColor: "#1e1e40", marginVertical: 16 },
-  sectionLabel: { color: "#475569", fontSize: 12, fontWeight: "700", letterSpacing: 1, textTransform: "uppercase", marginBottom: 10 },
-  statusCard: {
-    backgroundColor: "#1a1a2e", borderRadius: 14,
-    borderWidth: 1, borderColor: "#2d2d4e",
-    padding: 14, marginBottom: 12,
+  accountAvatarText: {
+    color: '#15803D',
+    fontSize: 17,
+    fontWeight: '800',
   },
-  statusRow: { flexDirection: "row", alignItems: "flex-start", gap: 10 },
-  statusLabel: { fontSize: 14, fontWeight: "700" },
-  statusSublabel: { color: "#64748b", fontSize: 12, marginTop: 2 },
-  failedHint: { color: "#ef4444", fontSize: 12, marginTop: 8 },
-  syncMsgText: { color: "#22c55e", fontSize: 12, marginTop: 8, fontWeight: "600" },
-  actionBtn: {
-    flexDirection: "row", alignItems: "center", gap: 12,
-    backgroundColor: "#1a1a2e", borderRadius: 12,
-    borderWidth: 1, borderColor: "#2d2d4e",
-    paddingVertical: 14, paddingHorizontal: 14,
+  accountEmail: {
+    color: '#0F172A',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  accountSubtext: {
+    color: '#64748B',
+    fontSize: 12,
+    marginTop: 2,
+  },
+  divider: {
+    height: 1,
+    backgroundColor: '#E2E8F0',
+    marginVertical: 14,
+  },
+  sectionLabel: {
+    color: '#64748B',
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 0.8,
+    textTransform: 'uppercase',
     marginBottom: 8,
   },
-  actionBtnDisabled: { opacity: 0.6 },
-  actionBtnText: { flex: 1, color: "#cbd5e1", fontSize: 14, fontWeight: "600" },
-  disconnectBtn: {
-    flexDirection: "row", alignItems: "center", gap: 10,
+  statusCard: {
+    backgroundColor: '#F8FAF6',
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    padding: 13,
+    marginBottom: 10,
+  },
+  statusRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 10,
+  },
+  statusLabel: {
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  statusSublabel: {
+    color: '#64748B',
+    fontSize: 11,
+    marginTop: 2,
+  },
+  failedHint: {
+    color: '#DC2626',
+    fontSize: 11,
+    marginTop: 6,
+    fontWeight: '600',
+  },
+  syncMsgText: {
+    color: '#16A34A',
+    fontSize: 11,
+    marginTop: 6,
+    fontWeight: '600',
+  },
+  actionBtnHighlight: {
+    minHeight: 48,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: '#F0FDF4',
+    borderRadius: 12,
+    borderWidth: 1.5,
+    borderColor: '#86EFAC',
     paddingVertical: 12,
+    paddingHorizontal: 12,
+    marginBottom: 8,
   },
-  disconnectText: { color: "#ef4444", fontSize: 14, fontWeight: "600" },
-  placeholderCard: {
-    flexDirection: "row", alignItems: "center", gap: 10,
-    backgroundColor: "#1a1a2e", borderRadius: 12,
-    borderWidth: 1, borderColor: "#2d2d4e",
-    paddingVertical: 14, paddingHorizontal: 14,
+  actionBtnHighlightText: {
+    flex: 1,
+    color: '#15803D',
+    fontSize: 13,
+    fontWeight: '700',
   },
-  placeholderText: { color: "#475569", fontSize: 14 },
-  // Setup overlay
-  setupOverlay: { flex: 1, backgroundColor: "#0f0f1e" },
+  actionBtn: {
+    minHeight: 48,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: '#FFFFFF',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    paddingVertical: 12,
+    paddingHorizontal: 12,
+    marginBottom: 8,
+  },
+  actionBtnDisabled: {
+    opacity: 0.6,
+  },
+  actionBtnText: {
+    flex: 1,
+    color: '#1E293B',
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  disconnectBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingVertical: 10,
+    paddingHorizontal: 4,
+  },
+  disconnectText: {
+    color: '#DC2626',
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  setupOverlay: {
+    flex: 1,
+    backgroundColor: '#F8FAF6',
+  },
   setupHeader: {
-    backgroundColor: "#0f0f1e", paddingHorizontal: 16, paddingBottom: 12,
-    borderBottomWidth: 1, borderBottomColor: "#1e1e40",
+    backgroundColor: '#1B5E20',
+    paddingHorizontal: 16,
+    paddingBottom: 12,
   },
-  backBtn: { flexDirection: "row", alignItems: "center", gap: 6 },
-  backBtnText: { color: "#f8fafc", fontSize: 16, fontWeight: "600" },
+  backBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  backBtnText: {
+    color: '#FFFFFF',
+    fontSize: 16,
+    fontWeight: '600',
+  },
 });

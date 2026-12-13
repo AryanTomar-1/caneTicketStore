@@ -1,41 +1,58 @@
 // ─── app/backup-setup.tsx ─────────────────────────────────────────────────────
-// First-time backup setup screen (also reused from sidebar "Start Backup").
-// Handles: email validation, internet check, Google OAuth, Drive folder setup,
-// existing backup detection, and conflict-free first sync.
+// First-time backup setup screen matching Stitch design "first time backup setup.png"
+// Preserves all existing: email validation, Google OAuth, Drive folder setup,
+// existing backup detection, restore mode, skip flow, and error handling.
 
-import React, { useState, useCallback } from "react";
+import React, { useState, useCallback } from 'react';
 import {
-  View, Text, TextInput, TouchableOpacity, StyleSheet,
-  ActivityIndicator, Modal, ScrollView, Alert, KeyboardAvoidingView,
-  Platform, Animated,
-} from "react-native";
-import { Ionicons } from "@expo/vector-icons";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { useBackup } from "../context/BackupContext";
+  View,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  StyleSheet,
+  ActivityIndicator,
+  Modal,
+  ScrollView,
+  Alert,
+  KeyboardAvoidingView,
+  Platform,
+  StatusBar,
+} from 'react-native';
+import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useRouter } from 'expo-router';
+import * as Haptics from 'expo-haptics';
+import { useBackup } from '../context/BackupContext';
+import { useSeason } from '../context/SeasonContext';
 import {
   connectGoogleAccount,
   initializeBackup,
   restoreFromDrive,
-  checkForExistingBackup,
   getFriendlyBackupErrorMessage,
-} from "../backup/BackupService";
-import { isOnline } from "../backup/SyncManager";
-import { DriveBackupPayload, DriveMetadata } from "../backup/BackupTypes";
-import { formatDateTime } from "../utils/storage";
+} from '../backup/BackupService';
+import { isOnline } from '../backup/SyncManager';
+import { getTokens } from '../backup/BackupStorage';
+import { DriveBackupPayload, DriveMetadata } from '../backup/BackupTypes';
+import { formatDateTime } from '../utils/storage';
+import { speakIfEnabled } from '../utils/audioGuide';
+import { VoiceMicButton } from '../components/VoiceMicButton';
+import { Shadows } from '../constants/theme';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 type SetupStep =
-  | "email_entry"     // user enters email
-  | "validating"      // validating email + checking internet
-  | "google_auth"     // OAuth flow
-  | "checking_drive"  // checking for existing backup
-  | "existing_found"  // existing backup detected — ask restore or start fresh
-  | "creating"        // creating folders + uploading
-  | "done"            // success
-  | "error";          // error state
+  | 'email_entry'
+  | 'validating'
+  | 'google_auth'
+  | 'checking_drive'
+  | 'existing_found'
+  | 'creating'
+  | 'done'
+  | 'error';
 
 interface ExistingBackupInfo {
+  googleEmail?: string;
+  googleAccountId?: string;
   driveFileId: string;
   driveMetadataFileId: string;
   driveFolderId: string;
@@ -45,9 +62,9 @@ interface ExistingBackupInfo {
 }
 
 interface Props {
-  onComplete: () => void;   // called after successful setup OR skip
-  onDismiss?: () => void;   // called when user backs out (optional, e.g. from sidebar)
-  showSkip?: boolean;       // show "Skip for Now" — only for first-time setup
+  onComplete: () => void;
+  onDismiss?: () => void;
+  showSkip?: boolean;
 }
 
 // ─── Email Validator ──────────────────────────────────────────────────────────
@@ -57,32 +74,70 @@ const isValidEmail = (email: string): boolean => {
   return regex.test(email.trim());
 };
 
-// ─── Component ────────────────────────────────────────────────────────────────
-
-export default function BackupSetupScreen({ onComplete, onDismiss, showSkip = true }: Props) {
+export default function BackupSetupScreen({
+  onComplete,
+  onDismiss,
+  showSkip = true,
+}: Props): React.ReactElement {
   const insets = useSafeAreaInsets();
-  const { skipSetup, completeSetup } = useBackup();
+  const router = useRouter();
+  const { settings, skipSetup, completeSetup } = useBackup();
+  const { selectedSeason } = useSeason();
 
-  const [step, setStep] = useState<SetupStep>("email_entry");
-  const [email, setEmail] = useState("");
-  const [emailError, setEmailError] = useState("");
-  const [errorMessage, setErrorMessage] = useState("");
-  const [statusMessage, setStatusMessage] = useState("");
+  const handleDone = useCallback(() => {
+    if (onComplete) {
+      onComplete();
+    } else if (router.canGoBack()) {
+      router.back();
+    } else {
+      router.replace('/(tabs)');
+    }
+  }, [onComplete, router]);
+
+  const handleDismiss = useCallback(() => {
+    if (onDismiss) {
+      onDismiss();
+    } else if (onComplete) {
+      onComplete();
+    } else if (router.canGoBack()) {
+      router.back();
+    } else {
+      router.replace('/(tabs)');
+    }
+  }, [onDismiss, onComplete, router]);
+
+  const [step, setStep] = useState<SetupStep>('email_entry');
+  const [email, setEmail] = useState<string>('');
+  const [emailError, setEmailError] = useState<string>('');
+  const [errorMessage, setErrorMessage] = useState<string>('');
+  const [statusMessage, setStatusMessage] = useState<string>('');
   const [existingInfo, setExistingInfo] = useState<ExistingBackupInfo | null>(null);
-  const [showSkipWarning, setShowSkipWarning] = useState(false);
+  const [showSkipWarning, setShowSkipWarning] = useState<boolean>(false);
+
+  // Audio Guide Speech
+  const speakGuide = () => {
+    try {
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      const text =
+        'अपनी पर्चियां सुरक्षित रखें। Google Drive बैकअप चालू करने से आपकी पर्चियां सुरक्षित रहेंगी और फोन बदलने या खोने पर भी वापस मिल जाएंगी।';
+      speakIfEnabled(text, true);
+    } catch (e) {
+      console.warn('TTS error:', e);
+    }
+  };
 
   // ── Email validation ────────────────────────────────────────────────────────
   const validateEmail = (val: string): boolean => {
     const trimmed = val.trim();
     if (!trimmed) {
-      setEmailError("Kripya email address enter karein.");
-      return false;
+      // Email is optional in direct Google Sign-in flow, but if entered it must be valid
+      return true;
     }
     if (!isValidEmail(trimmed)) {
-      setEmailError("Kripya sahi email address enter karein.");
+      setEmailError('कृपया सही ईमेल पता दर्ज करें।');
       return false;
     }
-    setEmailError("");
+    setEmailError('');
     return true;
   };
 
@@ -90,69 +145,65 @@ export default function BackupSetupScreen({ onComplete, onDismiss, showSkip = tr
   const handleContinue = useCallback(async () => {
     if (!validateEmail(email)) return;
 
-    setStep("validating");
-    setStatusMessage("Internet connection check ho raha hai...");
+    setStep('validating');
+    setStatusMessage('इंटरनेट कनेक्शन जांचा जा रहा है...');
 
     // Step 1: Check internet
     const online = await isOnline();
     if (!online) {
       Alert.alert(
-        "Internet Nahi Mila",
-        "Internet connection available nahi hai. Backup setup ke liye internet connection zaroori hai.",
+        'इंटरनेट उपलब्ध नहीं है',
+        'Google Drive बैकअप सेटअप के लिए इंटरनेट कनेक्शन आवश्यक है। कृपया डेटा या वाई-फ़ाई चालू करें।',
         [
-          { text: "Retry", onPress: () => { setStep("email_entry"); handleContinue(); } },
-          { text: "Cancel", onPress: () => setStep("email_entry"), style: "cancel" },
+          { text: 'पुनः प्रयास करें', onPress: () => { setStep('email_entry'); handleContinue(); } },
+          { text: 'रद्द करें', onPress: () => setStep('email_entry'), style: 'cancel' },
         ]
       );
-      setStep("email_entry");
+      setStep('email_entry');
       return;
     }
 
     // Step 2: Google OAuth
-    setStep("google_auth");
-    setStatusMessage("Google account se login ho raha hai...");
+    setStep('google_auth');
+    setStatusMessage('Google खाते से लॉगिन हो रहा है...');
     let tokens;
     try {
       tokens = await connectGoogleAccount();
     } catch (err: any) {
-      if (err.message === "USER_CANCELLED") {
-        Alert.alert(
-          "Backup Setup Adhura",
-          "Backup setup complete nahi hua.",
-          [
-            { text: "Try Again", onPress: () => setStep("email_entry") },
-            { text: "Cancel", onPress: () => setStep("email_entry"), style: "cancel" },
-          ]
-        );
-        setStep("email_entry");
+      if (err.message === 'USER_CANCELLED') {
+        Alert.alert('सेटअप अधूरा', 'Google साइन-इन पूरा नहीं हुआ।', [
+          { text: 'दोबारा प्रयास करें', onPress: () => setStep('email_entry') },
+          { text: 'रद्द करें', onPress: () => setStep('email_entry'), style: 'cancel' },
+        ]);
+        setStep('email_entry');
         return;
       }
-      console.error("[BACKUP] Google login error:", err);
-      setStep("error");
+      console.error('[BACKUP] Google login error:', err);
+      setStep('error');
       setErrorMessage(getFriendlyBackupErrorMessage(err));
       return;
     }
 
-    // Verify authenticated account matches entered email
-    if (tokens.email && email.trim().toLowerCase() !== tokens.email.toLowerCase()) {
+    // Check account match if email was manually entered
+    if (email.trim() && tokens.email && email.trim().toLowerCase() !== tokens.email.toLowerCase()) {
       Alert.alert(
-        "Account Mismatch",
-        `Aapne ${email.trim()} enter kiya tha lekin aapne ${tokens.email} se login kiya. Kya aap ${tokens.email} use karna chahte hain?`,
+        'खाता मिलान',
+        `आपने ${email.trim()} लिखा था लेकिन आपने ${tokens.email} से लॉगिन किया है। क्या आप ${tokens.email} का उपयोग करना चाहते हैं?`,
         [
           {
-            text: `Haan, ${tokens.email} use karein`,
+            text: `हां, ${tokens.email} उपयोग करें`,
             onPress: async () => {
               setEmail(tokens.email || email);
               try {
                 await continueWithTokens(tokens);
               } catch (err: any) {
-                console.error("[BACKUP] continueWithTokens error:", err);
-                setStep("error");
+                console.error('[BACKUP] continueWithTokens error:', err);
+                setStep('error');
                 setErrorMessage(getFriendlyBackupErrorMessage(err));
               }
             },
           },
-          { text: "Nahi, wapas jayein", onPress: () => setStep("email_entry"), style: "cancel" },
+          { text: 'नहीं, वापस जाएं', onPress: () => setStep('email_entry'), style: 'cancel' },
         ]
       );
       return;
@@ -161,107 +212,134 @@ export default function BackupSetupScreen({ onComplete, onDismiss, showSkip = tr
     try {
       await continueWithTokens(tokens);
     } catch (err: any) {
-      console.error("[BACKUP] continueWithTokens error:", err);
-      setStep("error");
+      console.error('[BACKUP] continueWithTokens error:', err);
+      setStep('error');
       setErrorMessage(getFriendlyBackupErrorMessage(err));
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [email]);
 
+  const resolveAuthenticatedIdentity = async (tokens?: { email?: string; sub?: string }) => {
+    const storedTokens = !tokens?.email || !tokens?.sub ? await getTokens() : null;
+    const resolvedEmail =
+      tokens?.email?.trim() ||
+      storedTokens?.email?.trim() ||
+      settings.googleEmail?.trim() ||
+      email.trim();
+    const resolvedAccountId =
+      tokens?.sub || storedTokens?.sub || settings.googleAccountId;
+    return { resolvedEmail, resolvedAccountId };
+  };
+
   const continueWithTokens = async (tokens: any) => {
-    // Step 3: Check for existing backup
-    setStep("checking_drive");
-    setStatusMessage("Google Drive me backup dhundha ja raha hai...");
+    // Step 3: Check for existing backup in Drive
+    setStep('checking_drive');
+    setStatusMessage('Google Drive में पिछला बैकअप खोजा जा रहा है...');
 
     try {
       const driveInfo = await initializeBackup();
+      const { resolvedEmail, resolvedAccountId } = await resolveAuthenticatedIdentity(tokens);
 
       if (driveInfo.existingBackupFound && driveInfo.existingPayload) {
-        // Existing backup found
         setExistingInfo({
+          googleEmail: resolvedEmail,
+          googleAccountId: resolvedAccountId,
           driveFileId: driveInfo.driveFileId,
           driveMetadataFileId: driveInfo.driveMetadataFileId,
           driveFolderId: driveInfo.driveFolderId,
           driveDataFolderId: driveInfo.driveDataFolderId,
           payload: driveInfo.existingPayload,
         });
-        setStep("existing_found");
+        setStep('existing_found');
       } else {
-        // No existing backup — create fresh
         await createFreshBackup(tokens, driveInfo);
       }
     } catch (err: any) {
-      console.error("[BACKUP] initializeBackup error:", err);
-      setStep("error");
+      console.error('[BACKUP] initializeBackup error:', err);
+      setStep('error');
       setErrorMessage(getFriendlyBackupErrorMessage(err));
     }
   };
 
   const createFreshBackup = async (tokens: any, driveInfo: any) => {
-    setStep("creating");
-    setStatusMessage("Backup folder create ho raha hai...");
+    setStep('creating');
+    setStatusMessage('सुरक्षित बैकअप फ़ोल्डर तैयार किया जा रहा है...');
 
     try {
+      const { resolvedEmail, resolvedAccountId } = await resolveAuthenticatedIdentity(tokens);
       await completeSetup({
-        googleEmail: tokens.email || email.trim(),
-        googleAccountId: tokens.sub,
+        googleEmail: resolvedEmail,
+        googleAccountId: resolvedAccountId,
         driveFileId: driveInfo.driveFileId,
         driveMetadataFileId: driveInfo.driveMetadataFileId,
         driveFolderId: driveInfo.driveFolderId,
         driveDataFolderId: driveInfo.driveDataFolderId,
       });
 
-      setStep("done");
-      setStatusMessage("Backup successfully enable ho gaya!");
-      setTimeout(() => onComplete(), 1500);
+      setStep('done');
+      setStatusMessage('Google Drive बैकअप सफलतापूर्वक चालू हो गया!');
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      setTimeout(() => handleDone(), 1500);
     } catch (err: any) {
-      console.error("[BACKUP] createFreshBackup error:", err);
-      setStep("error");
+      console.error('[BACKUP] createFreshBackup error:', err);
+      setStep('error');
       setErrorMessage(getFriendlyBackupErrorMessage(err));
     }
   };
 
   const handleRestoreExisting = async () => {
     if (!existingInfo) return;
-    setStep("creating");
-    setStatusMessage("Data restore ho raha hai...");
+    setStep('creating');
+    setStatusMessage('Google Drive से डेटा वापस लाया जा रहा है...');
     try {
-      await restoreFromDrive(existingInfo.driveFileId, "merge");
+      await restoreFromDrive(existingInfo.driveFileId, 'merge');
+      const { resolvedEmail, resolvedAccountId } = await resolveAuthenticatedIdentity({
+        email: existingInfo.googleEmail,
+        sub: existingInfo.googleAccountId,
+      });
       await completeSetup({
-        googleEmail: existingInfo.payload?.seasons[0] ? email.trim() : email.trim(),
+        googleEmail: resolvedEmail,
+        googleAccountId: resolvedAccountId,
         driveFileId: existingInfo.driveFileId,
         driveMetadataFileId: existingInfo.driveMetadataFileId,
         driveFolderId: existingInfo.driveFolderId,
         driveDataFolderId: existingInfo.driveDataFolderId,
       });
-      setStep("done");
-      setStatusMessage("Data restore ho gaya! Backup enable ho gaya.");
-      setTimeout(() => onComplete(), 2000);
+      setStep('done');
+      setStatusMessage('डेटा सफलतापूर्वक पुनर्स्थापित हो गया!');
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      setTimeout(() => handleDone(), 2000);
     } catch (err: any) {
-      console.error("[BACKUP] handleRestoreExisting error:", err);
-      setStep("error");
+      console.error('[BACKUP] handleRestoreExisting error:', err);
+      setStep('error');
       setErrorMessage(getFriendlyBackupErrorMessage(err));
     }
   };
 
   const handleSkipRestore = async () => {
     if (!existingInfo) return;
-    setStep("creating");
-    setStatusMessage("Backup enable ho raha hai...");
+    setStep('creating');
+    setStatusMessage('बैकअप सक्रिय किया जा रहा है...');
     try {
+      const { resolvedEmail, resolvedAccountId } = await resolveAuthenticatedIdentity({
+        email: existingInfo.googleEmail,
+        sub: existingInfo.googleAccountId,
+      });
       await completeSetup({
-        googleEmail: email.trim(),
+        googleEmail: resolvedEmail,
+        googleAccountId: resolvedAccountId,
         driveFileId: existingInfo.driveFileId,
         driveMetadataFileId: existingInfo.driveMetadataFileId,
         driveFolderId: existingInfo.driveFolderId,
         driveDataFolderId: existingInfo.driveDataFolderId,
       });
-      setStep("done");
-      setStatusMessage("Backup enable ho gaya!");
-      setTimeout(() => onComplete(), 1500);
+      setStep('done');
+      setStatusMessage('बैकअप सक्षम हो गया!');
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      setTimeout(() => handleDone(), 1500);
     } catch (err: any) {
-      console.error("[BACKUP] handleSkipRestore error:", err);
-      setStep("error");
+      console.error('[BACKUP] handleSkipRestore error:', err);
+      setStep('error');
       setErrorMessage(getFriendlyBackupErrorMessage(err));
     }
   };
@@ -274,174 +352,318 @@ export default function BackupSetupScreen({ onComplete, onDismiss, showSkip = tr
   const handleSkipConfirm = async () => {
     setShowSkipWarning(false);
     await skipSetup();
-    onComplete();
+    handleDone();
   };
 
-  // ── Render ──────────────────────────────────────────────────────────────────
-  const isProcessing = ["validating", "google_auth", "checking_drive", "creating"].includes(step);
-
+  const isProcessing = ['validating', 'google_auth', 'checking_drive', 'creating'].includes(step);
   const totalRecords = existingInfo?.payload?.seasons.reduce((s, x) => s + x.tickets.length, 0) ?? 0;
   const lastBackup = existingInfo?.payload?.exportedAt
     ? formatDateTime(existingInfo.payload.exportedAt)
     : null;
 
   return (
-    <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === "ios" ? "padding" : "height"}>
+    <KeyboardAvoidingView
+      style={{ flex: 1, backgroundColor: '#F8FAF6' }}
+      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+    >
+      <StatusBar barStyle="light-content" backgroundColor="#1B5E20" />
+
+      {/* Top Header */}
+      <View style={[styles.header, { paddingTop: Math.max(insets.top, 14) }]}>
+        <TouchableOpacity
+          onPress={handleDismiss}
+          style={styles.headerBackBtn}
+          activeOpacity={0.8}
+        >
+          <Ionicons name="arrow-back" size={24} color="#FFFFFF" />
+        </TouchableOpacity>
+        <Text style={styles.headerTitle}>बैकअप सेटअप</Text>
+        <View style={styles.headerRight}>
+          <TouchableOpacity
+            style={styles.headerSpeakerBtn}
+            onPress={speakGuide}
+            activeOpacity={0.8}
+          >
+            <Ionicons name="volume-high" size={20} color="#FFFFFF" />
+          </TouchableOpacity>
+          <View style={styles.headerProfileBtn}>
+            <Ionicons name="person" size={18} color="#FFFFFF" />
+          </View>
+        </View>
+      </View>
+
       <ScrollView
-        style={[styles.container, { paddingTop: Math.max(insets.top, 24) }]}
+        style={styles.scrollArea}
         contentContainerStyle={styles.scrollContent}
+        showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
       >
-        {/* Header Icon */}
-        <View style={styles.iconCircle}>
-          <Ionicons name="cloud-upload-outline" size={40} color="#f0a500" />
+        {/* 1. Hero Card */}
+        <View style={styles.heroCard}>
+          <View style={styles.illustrationWrapper}>
+            <View style={styles.illustrationCircle}>
+              <Ionicons name="cloud-upload-outline" size={44} color="#FFFFFF" />
+            </View>
+            <View style={styles.shieldBadge}>
+              <Ionicons name="shield-checkmark-outline" size={18} color="#7C2D12" />
+            </View>
+          </View>
+
+          <Text style={styles.heroTitle}>अपनी पर्चियां सुरक्षित रखें</Text>
+          <Text style={styles.heroSubtitle}>
+            अपने Google खाते से जुड़कर अपनी पर्चियों का बैकअप सुरक्षित रखें।
+          </Text>
         </View>
 
-        {/* Title */}
-        <Text style={styles.title}>Apne data ka backup{"\n"}surakshit rakhein</Text>
-        <Text style={styles.subtitle}>
-          Google Drive par apne app data ka backup rakhein, taaki phone badalne, app delete hone ya
-          reinstall karne ke baad aapka data wapas mil sake.
-        </Text>
+        {/* 2. Active Season Security Pill */}
+        <View style={styles.seasonSecurityPill}>
+          <View style={styles.syncCircle}>
+            <MaterialCommunityIcons name="sync" size={20} color="#15803D" />
+          </View>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.seasonSecurityTitle}>
+              सत्र {selectedSeason || '2025-26'} सुरक्षा
+            </Text>
+            <Text style={styles.seasonSecuritySubtitle}>स्वचालित सुरक्षित स्टोरेज</Text>
+          </View>
+          <View style={styles.safeBadge}>
+            <Ionicons name="lock-closed" size={12} color="#15803D" />
+            <Text style={styles.safeBadgeText}>सुरक्षित</Text>
+          </View>
+        </View>
 
-        {/* Email Entry */}
-        {step === "email_entry" && (
+        {/* 3. Section: Benefits */}
+        <View style={styles.benefitsSection}>
+          <View style={styles.benefitsHeader}>
+            <Ionicons name="checkmark-circle-outline" size={20} color="#15803D" />
+            <Text style={styles.benefitsHeaderText}>बैकअप के मुख्य लाभ</Text>
+          </View>
+
+          {/* Benefit 1 */}
+          <View style={styles.benefitCard}>
+            <View style={styles.benefitIconBox}>
+              <Ionicons name="phone-portrait-outline" size={22} color="#15803D" />
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.benefitTitle}>फोन खोने या बदलने पर भी</Text>
+              <Text style={styles.benefitSubtitle}>
+                नया फोन लेने पर बस अपना खाता खोलें, सारी पर्चियां तुरंत वापस मिलेंगी।
+              </Text>
+            </View>
+          </View>
+
+          {/* Benefit 2 */}
+          <View style={styles.benefitCard}>
+            <View style={styles.benefitIconBox}>
+              <Ionicons name="sync" size={22} color="#15803D" />
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.benefitTitle}>इंटरनेट आते ही अपने आप सिंक</Text>
+              <Text style={styles.benefitSubtitle}>
+                खेत में बिना नेटवर्क के पर्ची देखें, नेटवर्क मिलते ही डेटा स्वतः सुरक्षित हो
+                जाएगा।
+              </Text>
+            </View>
+          </View>
+
+          {/* Benefit 3 */}
+          <View style={styles.benefitCard}>
+            <View style={styles.benefitIconBox}>
+              <Ionicons name="lock-closed-outline" size={22} color="#15803D" />
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.benefitTitle}>पूर्ण गोपनीयता व नियंत्रण</Text>
+              <Text style={styles.benefitSubtitle}>
+                आपका डेटा केवल आपके निजी Google खाते में रहेगा, कोई तीसरा व्यक्ति नहीं देख
+                सकता।
+              </Text>
+            </View>
+          </View>
+        </View>
+
+        {/* 4. Critical Advice Warning Callout */}
+        <View style={styles.adviceCard}>
+          <View style={styles.adviceIconCircle}>
+            <Ionicons name="information-circle" size={22} color="#9A3412" />
+          </View>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.adviceTitle}>एक जरूरी सलाह</Text>
+            <Text style={styles.adviceText}>
+              बैकअप बंद होने पर फोन से ऐप हटाने या स्थानीय डेटा मिटने पर पर्चियां वापस नहीं
+              मिल सकतीं। इसे चालू रखना हमेशा सुरक्षित है।
+            </Text>
+          </View>
+        </View>
+
+        {/* 5. Dynamic Steps View */}
+
+        {/* 5.1 Email Entry & Continue */}
+        {step === 'email_entry' && (
           <View style={styles.formSection}>
-            <Text style={styles.fieldLabel}>Google Account Email</Text>
             <View style={[styles.inputWrapper, emailError ? styles.inputWrapperError : null]}>
-              <Ionicons name="mail-outline" size={18} color="#64748b" style={styles.inputIcon} />
+              <Ionicons name="mail-outline" size={18} color="#64748B" style={{ marginRight: 8 }} />
               <TextInput
                 style={styles.input}
                 value={email}
-                onChangeText={v => { setEmail(v); if (emailError) setEmailError(""); }}
-                placeholder="aapka@gmail.com"
-                placeholderTextColor="#4a5568"
+                onChangeText={(v) => {
+                  setEmail(v);
+                  if (emailError) setEmailError('');
+                }}
+                placeholder="Google Account Email (वैकल्पिक)"
+                placeholderTextColor="#94A3B8"
                 keyboardType="email-address"
                 autoCapitalize="none"
                 autoCorrect={false}
-                autoComplete="email"
+              />
+              <VoiceMicButton
+                variant="compact"
+                onResult={t => {
+                  setEmail(t.replace(/\s+/g, '').toLowerCase());
+                  if (emailError) setEmailError('');
+                }}
               />
             </View>
-            {emailError ? (
-              <Text style={styles.errorText}>
-                <Ionicons name="warning-outline" size={13} /> {emailError}
-              </Text>
-            ) : null}
+            {emailError ? <Text style={styles.errorText}>⚠️ {emailError}</Text> : null}
 
-            <TouchableOpacity style={styles.primaryBtn} onPress={handleContinue} activeOpacity={0.85}>
-              <Ionicons name="cloud-upload-outline" size={18} color="#0f0f1e" />
-              <Text style={styles.primaryBtnText}>Continue</Text>
+            {/* Big Green Primary CTA */}
+            <TouchableOpacity
+              style={styles.primaryGoogleBtn}
+              onPress={handleContinue}
+              activeOpacity={0.85}
+            >
+              <Ionicons name="logo-google" size={20} color="#FFFFFF" />
+              <Text style={styles.primaryGoogleBtnText}>
+                Google खाते से जुड़ें
+              </Text>
             </TouchableOpacity>
 
+            {/* Skip for Now */}
             {showSkip && (
-              <TouchableOpacity style={styles.skipBtn} onPress={handleSkipPress} activeOpacity={0.7}>
-                <Text style={styles.skipBtnText}>Skip for Now</Text>
+              <TouchableOpacity
+                style={styles.skipBtn}
+                onPress={handleSkipPress}
+                activeOpacity={0.7}
+              >
+                <Text style={styles.skipBtnText}>अभी नहीं</Text>
               </TouchableOpacity>
             )}
           </View>
         )}
 
-        {/* Processing State */}
+        {/* 5.2 Processing State */}
         {isProcessing && (
           <View style={styles.processingSection}>
-            <ActivityIndicator size="large" color="#f0a500" />
+            <ActivityIndicator size="large" color="#15803D" />
             <Text style={styles.processingText}>{statusMessage}</Text>
-            {step === "google_auth" && (
+            {step === 'google_auth' && (
               <Text style={styles.processingSubtext}>
-                Google login window band mat karein...
+                Google लॉगिन विंडो बंद न करें...
               </Text>
             )}
           </View>
         )}
 
-        {/* Existing Backup Found */}
-        {step === "existing_found" && existingInfo && (
+        {/* 5.3 Existing Backup Detected */}
+        {step === 'existing_found' && existingInfo && (
           <View style={styles.existingSection}>
             <View style={styles.backupFoundBadge}>
-              <Ionicons name="checkmark-circle" size={22} color="#22c55e" />
-              <Text style={styles.backupFoundText}>Backup Mil Gaya! ✅</Text>
+              <Ionicons name="checkmark-circle" size={22} color="#15803D" />
+              <Text style={styles.backupFoundText}>पुराना बैकअप मिल गया! ✅</Text>
             </View>
 
             <View style={styles.backupInfoCard}>
-              {lastBackup && <Text style={styles.backupInfoRow}>📅 Last Backup: {lastBackup}</Text>}
-              <Text style={styles.backupInfoRow}>📋 Records: {totalRecords} parichiyaan</Text>
+              {lastBackup && (
+                <Text style={styles.backupInfoRow}>📅 अंतिम बैकअप: {lastBackup}</Text>
+              )}
+              <Text style={styles.backupInfoRow}>📋 कुल रिकॉर्ड्स: {totalRecords} पर्चियां</Text>
               {existingInfo.payload?.appVersion && (
-                <Text style={styles.backupInfoRow}>📱 App Version: v{existingInfo.payload.appVersion}</Text>
+                <Text style={styles.backupInfoRow}>
+                  📱 ऐप संस्करण: v{existingInfo.payload.appVersion}
+                </Text>
               )}
             </View>
 
             <Text style={styles.restoreWarning}>
-              ⚠️ Restore karne par backup ka data aapke app me add/restore kiya jayega. Aapka local data safe rahega.
+              पुनर्स्थापना करने पर बैकअप का डेटा वर्तमान पर्चियों के साथ सुरक्षित रूप से जुड़ जाएगा।
             </Text>
 
-            <TouchableOpacity style={styles.primaryBtn} onPress={handleRestoreExisting} activeOpacity={0.85}>
-              <Ionicons name="download-outline" size={18} color="#0f0f1e" />
-              <Text style={styles.primaryBtnText}>Restore Backup</Text>
+            <TouchableOpacity
+              style={styles.primaryGoogleBtn}
+              onPress={handleRestoreExisting}
+              activeOpacity={0.85}
+            >
+              <Ionicons name="download-outline" size={20} color="#FFFFFF" />
+              <Text style={styles.primaryGoogleBtnText}>डेटा पुनर्स्थापित करें (Restore)</Text>
             </TouchableOpacity>
 
-            <TouchableOpacity style={styles.secondaryBtn} onPress={handleSkipRestore} activeOpacity={0.7}>
-              <Text style={styles.secondaryBtnText}>Fresh Start Karen (Restore Nahi)</Text>
+            <TouchableOpacity
+              style={styles.secondaryBtn}
+              onPress={handleSkipRestore}
+              activeOpacity={0.7}
+            >
+              <Text style={styles.secondaryBtnText}>नया बैकअप शुरू करें (पुनर्स्थापना नहीं)</Text>
             </TouchableOpacity>
           </View>
         )}
 
-        {/* Success */}
-        {step === "done" && (
+        {/* 5.4 Success State */}
+        {step === 'done' && (
           <View style={styles.successSection}>
-            <Ionicons name="checkmark-circle" size={64} color="#22c55e" />
-            <Text style={styles.successTitle}>Backup Enable Ho Gaya!</Text>
+            <Ionicons name="checkmark-circle" size={64} color="#15803D" />
+            <Text style={styles.successTitle}>बैकअप सक्षम हो गया!</Text>
             <Text style={styles.successSubtitle}>{statusMessage}</Text>
           </View>
         )}
 
-        {/* Error */}
-        {step === "error" && (
+        {/* 5.5 Error State */}
+        {step === 'error' && (
           <View style={styles.errorSection}>
-            <Ionicons name="cloud-offline-outline" size={52} color="#ef4444" />
-            <Text style={styles.errorTitle}>Backup Setup Nahi Hua</Text>
+            <Ionicons name="alert-circle-outline" size={52} color="#DC2626" />
+            <Text style={styles.errorTitle}>बैकअप चालू नहीं हो सका</Text>
             <Text style={styles.errorMsg}>{errorMessage}</Text>
-            <TouchableOpacity style={styles.primaryBtn} onPress={() => setStep("email_entry")} activeOpacity={0.85}>
-              <Ionicons name="refresh-outline" size={18} color="#0f0f1e" />
-              <Text style={styles.primaryBtnText}>Dobara Try Karein</Text>
+            <TouchableOpacity
+              style={styles.primaryGoogleBtn}
+              onPress={() => setStep('email_entry')}
+              activeOpacity={0.85}
+            >
+              <Text style={styles.primaryGoogleBtnText}>दोबारा कोशिश करें</Text>
             </TouchableOpacity>
-            {showSkip && (
-              <TouchableOpacity style={styles.skipBtn} onPress={handleSkipPress} activeOpacity={0.7}>
-                <Text style={styles.skipBtnText}>Skip for Now</Text>
-              </TouchableOpacity>
-            )}
           </View>
         )}
       </ScrollView>
 
-      {/* Skip Warning Dialog */}
-      <Modal visible={showSkipWarning} transparent animationType="fade" onRequestClose={() => setShowSkipWarning(false)}>
+      {/* Skip Warning Modal */}
+      <Modal visible={showSkipWarning} transparent animationType="fade">
         <View style={styles.modalBackdrop}>
           <View style={styles.warningCard}>
             <View style={styles.warningIconRow}>
-              <Ionicons name="warning" size={28} color="#f0a500" />
-              <Text style={styles.warningTitle}>Warning</Text>
+              <Ionicons name="warning-outline" size={26} color="#DC2626" />
+              <Text style={styles.warningTitle}>डेटा नुकसान की चेतावनी</Text>
             </View>
+
             <Text style={styles.warningText}>
-              Aapka data backup band hai. Agar aapka phone/app delete ho jata hai, to app ka sara parchi data bhi
-              delete ho sakta hai aur reinstall karne par wapas nahi milega.
+              बिना बैकअप के, यदि आपका फोन खो जाता है, टूट जाता है या ऐप अनइंस्टॉल हो जाती है,
+              तो आपका पर्ची और वजन डेटा हमेशा के लिए मिट सकता है।
             </Text>
+
             <Text style={styles.warningHint}>
-              Backup shuru karne ke liye Cancel par click karein aur apna Google account enter karke Continue karein.
+              Google Drive बैकअप पूरी तरह मुफ़्त और सुरक्षित है।
             </Text>
+
             <View style={styles.warningBtnRow}>
               <TouchableOpacity
                 style={styles.warningCancelBtn}
                 onPress={() => setShowSkipWarning(false)}
                 activeOpacity={0.8}
               >
-                <Text style={styles.warningCancelText}>Cancel</Text>
+                <Text style={styles.warningCancelText}>वापस जाएं (सुरक्षित)</Text>
               </TouchableOpacity>
               <TouchableOpacity
                 style={styles.warningOkBtn}
                 onPress={handleSkipConfirm}
                 activeOpacity={0.8}
               >
-                <Text style={styles.warningOkText}>OK, Samajh Gaya</Text>
+                <Text style={styles.warningOkText}>हां, अभी छोड़ें</Text>
               </TouchableOpacity>
             </View>
           </View>
@@ -454,98 +676,447 @@ export default function BackupSetupScreen({ onComplete, onDismiss, showSkip = tr
 // ─── Styles ───────────────────────────────────────────────────────────────────
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: "#0f0f1e" },
-  scrollContent: { paddingHorizontal: 24, paddingBottom: 60, alignItems: "center" },
-  iconCircle: {
-    width: 88, height: 88, borderRadius: 44,
-    backgroundColor: "rgba(240,165,0,0.12)",
-    borderWidth: 2, borderColor: "rgba(240,165,0,0.3)",
-    alignItems: "center", justifyContent: "center",
-    marginBottom: 24, marginTop: 16,
+  header: {
+    backgroundColor: '#1B5E20',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    paddingVertical: 14,
   },
-  title: {
-    fontSize: 24, fontWeight: "800", color: "#f8fafc", textAlign: "center",
-    lineHeight: 32, marginBottom: 12,
+  headerBackBtn: {
+    padding: 4,
   },
-  subtitle: {
-    fontSize: 14, color: "#94a3b8", textAlign: "center",
-    lineHeight: 22, marginBottom: 32,
+  headerTitle: {
+    color: '#FFFFFF',
+    fontSize: 18,
+    fontWeight: '800',
+    letterSpacing: 0.3,
   },
-  formSection: { width: "100%" },
-  fieldLabel: { color: "#94a3b8", fontSize: 13, fontWeight: "600", marginBottom: 8, marginLeft: 2 },
+  headerRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  headerSpeakerBtn: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    backgroundColor: '#14532D',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  headerProfileBtn: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    backgroundColor: '#14532D',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  scrollArea: {
+    flex: 1,
+  },
+  scrollContent: {
+    paddingHorizontal: 16,
+    paddingBottom: 40,
+  },
+  // Hero Card
+  heroCard: {
+    backgroundColor: '#F0FDF4',
+    borderRadius: 20,
+    padding: 20,
+    marginTop: 14,
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: '#DCFCE7',
+    ...Shadows.card,
+  },
+  illustrationWrapper: {
+    position: 'relative',
+    marginBottom: 16,
+  },
+  illustrationCircle: {
+    width: 84,
+    height: 84,
+    borderRadius: 42,
+    backgroundColor: '#14532D',
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 4,
+    borderColor: '#86EFAC',
+  },
+  shieldBadge: {
+    position: 'absolute',
+    bottom: -2,
+    right: -4,
+    backgroundColor: '#FED7AA',
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 2,
+    borderColor: '#FFFFFF',
+  },
+  heroTitle: {
+    color: '#0F172A',
+    fontSize: 22,
+    fontWeight: '800',
+    textAlign: 'center',
+    marginBottom: 8,
+  },
+  heroSubtitle: {
+    color: '#475569',
+    fontSize: 14,
+    textAlign: 'center',
+    lineHeight: 21,
+  },
+  // Season Security Pill
+  seasonSecurityPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    backgroundColor: '#EFF6FF',
+    borderWidth: 1,
+    borderColor: '#DBEAFE',
+    borderRadius: 14,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    marginTop: 14,
+  },
+  syncCircle: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: '#DCFCE7',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  seasonSecurityTitle: {
+    color: '#0F172A',
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  seasonSecuritySubtitle: {
+    color: '#64748B',
+    fontSize: 12,
+    marginTop: 2,
+  },
+  safeBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: '#DCFCE7',
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 10,
+  },
+  safeBadgeText: {
+    color: '#15803D',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  // Benefits Section
+  benefitsSection: {
+    marginTop: 18,
+  },
+  benefitsHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginBottom: 10,
+    paddingHorizontal: 2,
+  },
+  benefitsHeaderText: {
+    color: '#0F172A',
+    fontSize: 16,
+    fontWeight: '800',
+  },
+  benefitCard: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 12,
+    backgroundColor: '#FFFFFF',
+    borderRadius: 14,
+    padding: 14,
+    marginBottom: 10,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    ...Shadows.card,
+  },
+  benefitIconBox: {
+    width: 42,
+    height: 42,
+    borderRadius: 12,
+    backgroundColor: '#EFF6FF',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  benefitTitle: {
+    color: '#0F172A',
+    fontSize: 15,
+    fontWeight: '700',
+    marginBottom: 4,
+  },
+  benefitSubtitle: {
+    color: '#475569',
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  // Advice Callout
+  adviceCard: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 12,
+    backgroundColor: '#FFF7ED',
+    borderWidth: 1,
+    borderColor: '#FED7AA',
+    borderRadius: 14,
+    padding: 14,
+    marginTop: 6,
+    marginBottom: 16,
+  },
+  adviceIconCircle: {
+    marginTop: 2,
+  },
+  adviceTitle: {
+    color: '#9A3412',
+    fontSize: 14,
+    fontWeight: '800',
+    marginBottom: 4,
+  },
+  adviceText: {
+    color: '#7C2D12',
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  // Form Section
+  formSection: {
+    width: '100%',
+    marginTop: 4,
+  },
   inputWrapper: {
-    flexDirection: "row", alignItems: "center",
-    backgroundColor: "#1a1a2e", borderWidth: 1, borderColor: "#2d2d4e",
-    borderRadius: 12, paddingHorizontal: 12, paddingVertical: 14,
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: '#CBD5E1',
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 12,
     marginBottom: 6,
   },
-  inputWrapperError: { borderColor: "#ef4444" },
-  inputIcon: { marginRight: 10 },
-  input: { flex: 1, color: "#f8fafc", fontSize: 15 },
-  errorText: { color: "#ef4444", fontSize: 12, marginBottom: 12, marginLeft: 2 },
-  primaryBtn: {
-    flexDirection: "row", alignItems: "center", justifyContent: "center",
-    backgroundColor: "#f0a500", borderRadius: 14,
-    paddingVertical: 16, paddingHorizontal: 24,
-    marginTop: 16, gap: 8,
+  inputWrapperError: {
+    borderColor: '#DC2626',
   },
-  primaryBtnText: { color: "#0f0f1e", fontSize: 16, fontWeight: "800" },
-  skipBtn: { alignItems: "center", paddingVertical: 16, marginTop: 8 },
-  skipBtnText: { color: "#64748b", fontSize: 14, fontWeight: "600", textDecorationLine: "underline" },
-  processingSection: { alignItems: "center", paddingVertical: 40, gap: 16 },
-  processingText: { color: "#cbd5e1", fontSize: 16, fontWeight: "600", textAlign: "center" },
-  processingSubtext: { color: "#64748b", fontSize: 13, textAlign: "center" },
-  existingSection: { width: "100%", alignItems: "center" },
+  input: {
+    flex: 1,
+    fontSize: 14,
+    color: '#0F172A',
+  },
+  errorText: {
+    color: '#DC2626',
+    fontSize: 12,
+    marginBottom: 10,
+    marginLeft: 4,
+  },
+  primaryGoogleBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 10,
+    backgroundColor: '#14532D',
+    borderRadius: 14,
+    paddingVertical: 15,
+    marginTop: 10,
+    ...Shadows.md,
+  },
+  primaryGoogleBtnText: {
+    color: '#FFFFFF',
+    fontSize: 16,
+    fontWeight: '800',
+  },
+  skipBtn: {
+    alignItems: 'center',
+    paddingVertical: 16,
+  },
+  skipBtnText: {
+    color: '#15803D',
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  // Processing
+  processingSection: {
+    alignItems: 'center',
+    paddingVertical: 30,
+    gap: 14,
+  },
+  processingText: {
+    color: '#0F172A',
+    fontSize: 15,
+    fontWeight: '700',
+    textAlign: 'center',
+  },
+  processingSubtext: {
+    color: '#64748B',
+    fontSize: 13,
+  },
+  // Existing Section
+  existingSection: {
+    width: '100%',
+    alignItems: 'center',
+    marginTop: 10,
+  },
   backupFoundBadge: {
-    flexDirection: "row", alignItems: "center", gap: 8,
-    backgroundColor: "rgba(34,197,94,0.12)", borderRadius: 20,
-    paddingHorizontal: 16, paddingVertical: 10, marginBottom: 16,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: '#DCFCE7',
+    borderRadius: 16,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    marginBottom: 14,
   },
-  backupFoundText: { color: "#22c55e", fontSize: 16, fontWeight: "700" },
+  backupFoundText: {
+    color: '#15803D',
+    fontSize: 15,
+    fontWeight: '700',
+  },
   backupInfoCard: {
-    backgroundColor: "#1a1a2e", borderWidth: 1, borderColor: "#2d2d4e",
-    borderRadius: 14, padding: 16, width: "100%", marginBottom: 16, gap: 8,
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    borderRadius: 14,
+    padding: 16,
+    width: '100%',
+    marginBottom: 14,
+    gap: 6,
   },
-  backupInfoRow: { color: "#cbd5e1", fontSize: 14 },
+  backupInfoRow: {
+    color: '#334155',
+    fontSize: 14,
+  },
   restoreWarning: {
-    color: "#f0a500", fontSize: 13, textAlign: "center",
-    lineHeight: 20, marginBottom: 20, opacity: 0.85,
+    color: '#64748B',
+    fontSize: 13,
+    textAlign: 'center',
+    lineHeight: 18,
+    marginBottom: 14,
   },
   secondaryBtn: {
-    alignItems: "center", paddingVertical: 14, width: "100%",
-    borderWidth: 1, borderColor: "#2d2d4e", borderRadius: 14, marginTop: 10,
+    alignItems: 'center',
+    paddingVertical: 14,
+    width: '100%',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#CBD5E1',
+    marginTop: 10,
   },
-  secondaryBtnText: { color: "#94a3b8", fontSize: 14, fontWeight: "600" },
-  successSection: { alignItems: "center", paddingVertical: 40, gap: 16 },
-  successTitle: { color: "#22c55e", fontSize: 22, fontWeight: "800", textAlign: "center" },
-  successSubtitle: { color: "#94a3b8", fontSize: 14, textAlign: "center" },
-  errorSection: { alignItems: "center", paddingVertical: 20, width: "100%", gap: 12 },
-  errorTitle: { color: "#ef4444", fontSize: 20, fontWeight: "800", textAlign: "center" },
-  errorMsg: { color: "#94a3b8", fontSize: 13, textAlign: "center", lineHeight: 20 },
-  // Modal
+  secondaryBtnText: {
+    color: '#475569',
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  // Success
+  successSection: {
+    alignItems: 'center',
+    paddingVertical: 30,
+    gap: 12,
+  },
+  successTitle: {
+    color: '#15803D',
+    fontSize: 20,
+    fontWeight: '800',
+  },
+  successSubtitle: {
+    color: '#475569',
+    fontSize: 14,
+    textAlign: 'center',
+  },
+  // Error
+  errorSection: {
+    alignItems: 'center',
+    paddingVertical: 20,
+    gap: 12,
+    width: '100%',
+  },
+  errorTitle: {
+    color: '#DC2626',
+    fontSize: 18,
+    fontWeight: '800',
+  },
+  errorMsg: {
+    color: '#475569',
+    fontSize: 13,
+    textAlign: 'center',
+    lineHeight: 18,
+  },
+  // Warning Modal
   modalBackdrop: {
-    flex: 1, backgroundColor: "rgba(0,0,0,0.75)",
-    alignItems: "center", justifyContent: "center", padding: 24,
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.6)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 24,
   },
   warningCard: {
-    backgroundColor: "#1a1a2e", borderRadius: 20,
-    borderWidth: 1, borderColor: "#f0a500",
-    padding: 24, width: "100%",
+    backgroundColor: '#FFFFFF',
+    borderRadius: 20,
+    padding: 22,
+    width: '100%',
+    ...Shadows.modal,
   },
-  warningIconRow: { flexDirection: "row", alignItems: "center", gap: 10, marginBottom: 14 },
-  warningTitle: { color: "#f0a500", fontSize: 18, fontWeight: "800" },
-  warningText: { color: "#cbd5e1", fontSize: 14, lineHeight: 22, marginBottom: 12 },
-  warningHint: { color: "#64748b", fontSize: 13, lineHeight: 20, marginBottom: 20 },
-  warningBtnRow: { flexDirection: "row", gap: 12 },
+  warningIconRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginBottom: 14,
+  },
+  warningTitle: {
+    color: '#DC2626',
+    fontSize: 17,
+    fontWeight: '800',
+  },
+  warningText: {
+    color: '#334155',
+    fontSize: 14,
+    lineHeight: 21,
+    marginBottom: 10,
+  },
+  warningHint: {
+    color: '#15803D',
+    fontSize: 13,
+    lineHeight: 18,
+    fontWeight: '600',
+    marginBottom: 20,
+  },
+  warningBtnRow: {
+    flexDirection: 'row',
+    gap: 10,
+  },
   warningCancelBtn: {
-    flex: 1, backgroundColor: "rgba(240,165,0,0.15)",
-    borderWidth: 1, borderColor: "#f0a500",
-    borderRadius: 12, paddingVertical: 14, alignItems: "center",
+    flex: 1,
+    backgroundColor: '#DCFCE7',
+    borderRadius: 12,
+    paddingVertical: 12,
+    alignItems: 'center',
   },
-  warningCancelText: { color: "#f0a500", fontSize: 14, fontWeight: "700" },
+  warningCancelText: {
+    color: '#15803D',
+    fontSize: 13,
+    fontWeight: '700',
+  },
   warningOkBtn: {
-    flex: 1, backgroundColor: "#f0a500",
-    borderRadius: 12, paddingVertical: 14, alignItems: "center",
+    flex: 1,
+    backgroundColor: '#FEE2E2',
+    borderRadius: 12,
+    paddingVertical: 12,
+    alignItems: 'center',
   },
-  warningOkText: { color: "#0f0f1e", fontSize: 14, fontWeight: "800" },
+  warningOkText: {
+    color: '#DC2626',
+    fontSize: 13,
+    fontWeight: '700',
+  },
 });

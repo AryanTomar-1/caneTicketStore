@@ -1,7 +1,7 @@
-﻿// ─── BackupTypes.ts ───────────────────────────────────────────────────────────
+// ─── BackupTypes.ts ───────────────────────────────────────────────────────────
 // All TypeScript interfaces and constants for the Google Drive backup system.
 
-import { Ticket, MillPaymentSettings } from '../types';
+import { Ticket, MillPaymentSettings, Farmer, FarmerProfile } from '../types';
 
 // ─── Backup Settings ──────────────────────────────────────────────────────────
 
@@ -33,6 +33,7 @@ export interface SyncQueueItem {
   seasonId: string;
   operation: SyncOperation;
   enqueuedAt: string;
+  queueNonce?: string;
   retryCount: number;
   lastAttemptAt?: string;
   status: SyncStatus;
@@ -74,6 +75,9 @@ export interface DriveBackupPayload {
   millPaymentSettings: Record<string, MillPaymentSettings | null>;
   caneRates: Record<string, string>;
   deletedIds: string[];
+  farmers?: Farmer[];
+  profile?: FarmerProfile;
+  schemaVersion?: number;
 }
 
 // ─── Drive Metadata ────────────────────────────────────────────────────────────
@@ -107,6 +111,8 @@ export interface RestoreResult {
   skippedCount: number;
   seasonCount: number;
   conflictCount: number;
+  farmersRestored?: number;
+  migratedAfterRestore?: boolean;
 }
 
 // ─── Google Tokens ────────────────────────────────────────────────────────────
@@ -127,7 +133,7 @@ export const BACKUP_FOLDER_NAME = 'Smart Kisan Backup';
 export const BACKUP_DATA_FOLDER_NAME = 'data';
 export const BACKUP_METADATA_FILE = 'metadata.json';
 export const BACKUP_DATA_FILE = 'backup_full.json';
-export const BACKUP_VERSION = 1;
+export const BACKUP_VERSION = 2;
 export const APP_NAME = 'SmartKissan' as const;
 export const MAX_RETRY_COUNT = 10;
 export const SYNC_BATCH_SIZE = 100;

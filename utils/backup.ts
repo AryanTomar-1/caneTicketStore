@@ -1,7 +1,7 @@
 import * as FileSystem from 'expo-file-system/legacy';
 import * as Sharing from 'expo-sharing';
 import * as DocumentPicker from 'expo-document-picker';
-import { exportFullDatabase, importDatabase, RestoreMode, RestoreResult } from './storage';
+import { exportFullDatabase, importDatabase, RestoreMode, RestoreResult, setLastLocalBackupFilename } from './storage';
 
 // ─── Export ───────────────────────────────────────────────────────────────────
 
@@ -45,6 +45,8 @@ export const exportBackupToFile = async (): Promise<string> => {
     dialogTitle: 'SmartKissan बैकअप सेव करें',
     UTI: 'public.json',
   });
+
+  await setLastLocalBackupFilename(filename);
 
   return filePath;
 };

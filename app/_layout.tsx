@@ -8,22 +8,42 @@ WebBrowser.maybeCompleteAuthSession();
 import { SeasonProvider } from '../context/SeasonContext';
 import { BackupProvider, useBackup } from '../context/BackupContext';
 import { cleanupOldSeasons } from '../utils/storage';
+import { migrateHistoricalFarmerRecords } from '../utils/migration';
+import { reconcileFarmerIdentityStatuses } from '../utils/farmerStorage';
+import { trySyncNow } from '../backup/SyncManager';
+import { addToSyncQueue } from '../backup/BackupStorage';
 import { useEffect, useState } from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, Animated, Easing, Platform, StatusBar as StatusBarRN } from 'react-native';
+import {
+  View,
+  Text,
+  TouchableOpacity,
+  StyleSheet,
+  Animated,
+  Easing,
+  Platform,
+  ActivityIndicator,
+  StatusBar as StatusBarRN,
+} from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
+import { Colors, Typography, Radii, Shadows } from '../constants/theme';
 import { useOTAUpdates } from '../hooks/useOTAUpdates';
 import { usePlayStoreUpdate } from '../hooks/usePlayStoreUpdate';
 import PlayStoreUpdateModal from '../components/PlayStoreUpdateModal';
 import { useRef } from 'react';
 import BackupSetupScreen from './backup-setup';
+import FarmerProfileSetupScreen from '../components/FarmerProfileSetupScreen';
 
 export const unstable_settings = { anchor: '(tabs)' };
 
-// ─── OTA Banner ───────────────────────────────────────────────────────────────
+// ─── Minimal OTA Update Notification Banner ─────────────────────────────────
 
-function OTABanner({ status, onApply, onCheck }: {
+function OTABanner({
+  status,
+  onApply,
+}: {
   status: string;
-  onApply: () => void;
-  onCheck: () => void;
+  onApply: () => Promise<void> | void;
+  onCheck?: () => void;
 }) {
   const insets = useSafeAreaInsets();
   const topInset = Math.max(
@@ -31,27 +51,30 @@ function OTABanner({ status, onApply, onCheck }: {
     Platform.OS === 'android' ? (StatusBarRN.currentHeight || 0) : 0
   );
 
-  const initialHiddenOffset = -(topInset + 120);
-  const slideAnim = useRef(new Animated.Value(initialHiddenOffset)).current;
-  const dotAnim = useRef(new Animated.Value(0)).current;
+  const [isDismissed, setIsDismissed] = useState(false);
+  const [isApplying, setIsApplying] = useState(false);
 
-  // Slide in when status changes to something visible
-  const visible = status === 'ready' || status === 'downloading' || status === 'checking';
+  // STRICT REQUIREMENT: Only show when update is completely downloaded and ready to apply.
+  // Never show intermediate statuses (checking, downloading, error, up-to-date, idle).
+  const visible = status === 'ready' && !isDismissed;
   const [shouldRender, setShouldRender] = useState(visible);
+
+  const initialHiddenOffset = -(topInset + 90);
+  const slideAnim = useRef(new Animated.Value(initialHiddenOffset)).current;
 
   useEffect(() => {
     if (visible) {
       setShouldRender(true);
       Animated.timing(slideAnim, {
         toValue: 0,
-        duration: 350,
+        duration: 320,
         easing: Easing.out(Easing.cubic),
         useNativeDriver: true,
       }).start();
     } else {
       Animated.timing(slideAnim, {
-        toValue: -(topInset + 120),
-        duration: 350,
+        toValue: -(topInset + 90),
+        duration: 250,
         easing: Easing.in(Easing.cubic),
         useNativeDriver: true,
       }).start(() => {
@@ -60,89 +83,165 @@ function OTABanner({ status, onApply, onCheck }: {
     }
   }, [visible, topInset]);
 
-  // Animated pulsing dot for downloading/checking
+  // Fallback safety timeout if reload takes too long or fails silently
   useEffect(() => {
-    if (status === 'downloading' || status === 'checking') {
-      const loop = Animated.loop(
-        Animated.sequence([
-          Animated.timing(dotAnim, { toValue: 1, duration: 600, useNativeDriver: true }),
-          Animated.timing(dotAnim, { toValue: 0.3, duration: 600, useNativeDriver: true }),
-        ])
-      );
-      loop.start();
-      return () => loop.stop();
-    } else {
-      dotAnim.setValue(1);
-    }
-  }, [status]);
+    if (!isApplying) return;
+    const timer = setTimeout(() => {
+      setIsApplying(false);
+    }, 8000);
+    return () => clearTimeout(timer);
+  }, [isApplying]);
 
-  const dotOpacity = dotAnim;
+  const handleApply = async () => {
+    if (isApplying) return;
+    setIsApplying(true);
+    try {
+      await onApply();
+    } catch (err) {
+      console.warn('[OTA] Failed to apply update:', err);
+      setIsApplying(false);
+    }
+  };
+
+  const handleDismiss = () => {
+    setIsDismissed(true);
+  };
 
   if (!shouldRender) return null;
 
   return (
-    <Animated.View style={[bannerStyles.container, { transform: [{ translateY: slideAnim }] }]}>
-      <View style={[bannerStyles.inner, { paddingTop: topInset + 6 }]}>
-        <Animated.View style={[
-          bannerStyles.dot,
-          { opacity: dotOpacity, backgroundColor: status === 'ready' ? '#2ecc71' : '#f0a500' },
-        ]} />
-
-        <View style={bannerStyles.textBlock}>
-          {status === 'checking' && (
-            <Text style={bannerStyles.label}>अपडेट जाँच रहे हैं...</Text>
-          )}
-          {status === 'downloading' && (
-            <Text style={bannerStyles.label}>नया अपडेट डाउनलोड हो रहा है...</Text>
-          )}
-          {status === 'ready' && (
-            <Text style={bannerStyles.label}>✅ नया अपडेट तैयार है!</Text>
-          )}
+    <Animated.View
+      style={[
+        bannerStyles.wrapper,
+        {
+          top: topInset + 6,
+          transform: [{ translateY: slideAnim }],
+        },
+      ]}
+      pointerEvents="box-none"
+    >
+      <View style={bannerStyles.card}>
+        {/* Left Side: Icon badge + Text */}
+        <View style={bannerStyles.infoSection}>
+          <View style={bannerStyles.iconBadge}>
+            <Ionicons name="sparkles" size={17} color="#15803D" />
+          </View>
+          <Text style={bannerStyles.title}>
+            नया अपडेट उपलब्ध है
+          </Text>
         </View>
 
-        {status === 'ready' && (
-          <TouchableOpacity style={bannerStyles.restartBtn} onPress={onApply} activeOpacity={0.8}>
-            <Text style={bannerStyles.restartText}>अभी लागू करें</Text>
+        {/* Right Side: Apply Action Button + Dismiss */}
+        <View style={bannerStyles.actionSection}>
+          <TouchableOpacity
+            style={[
+              bannerStyles.applyButton,
+              isApplying && bannerStyles.applyButtonDisabled,
+            ]}
+            onPress={handleApply}
+            disabled={isApplying}
+            activeOpacity={0.8}
+            accessibilityRole="button"
+            accessibilityLabel="अभी लागू करें"
+          >
+            {isApplying ? (
+              <ActivityIndicator size="small" color="#FFFFFF" />
+            ) : (
+              <Text style={bannerStyles.applyButtonText}>अभी लागू करें</Text>
+            )}
           </TouchableOpacity>
-        )}
+
+          <TouchableOpacity
+            style={bannerStyles.dismissButton}
+            onPress={handleDismiss}
+            hitSlop={{ top: 10, bottom: 10, left: 8, right: 8 }}
+            accessibilityRole="button"
+            accessibilityLabel="हटाएं"
+          >
+            <Ionicons name="close" size={17} color="#64748B" />
+          </TouchableOpacity>
+        </View>
       </View>
     </Animated.View>
   );
 }
 
 const bannerStyles = StyleSheet.create({
-  container: {
+  wrapper: {
     position: 'absolute',
-    top: 0,
-    left: 0,
-    right: 0,
-    zIndex: 9999,
-    elevation: 20,
+    left: 12,
+    right: 12,
+    zIndex: 999999,
+    elevation: 999,
   },
-  inner: {
-    backgroundColor: '#1a1a2e',
-    borderBottomWidth: 1,
-    borderBottomColor: '#2d2d4e',
+  card: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: Radii.md,
+    borderWidth: 1.5,
+    borderColor: '#86EFAC', // subtle green accent border
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 16,
-    paddingVertical: 10,
-    gap: 10,
-  },
-  dot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-  },
-  textBlock: { flex: 1 },
-  label: { color: '#ccc', fontSize: 12, fontWeight: '600' },
-  restartBtn: {
-    backgroundColor: '#2ecc71',
-    borderRadius: 8,
+    justifyContent: 'space-between',
+    paddingVertical: 8,
     paddingHorizontal: 12,
-    paddingVertical: 6,
+    shadowColor: '#15803D',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.15,
+    shadowRadius: 10,
+    elevation: 8,
   },
-  restartText: { color: '#0f0f1e', fontSize: 12, fontWeight: '800' },
+  infoSection: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginRight: 6,
+  },
+  iconBadge: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    backgroundColor: '#DCFCE7', // soft green badge background
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  title: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#14532D',
+    flex: 1,
+    flexWrap: 'wrap',
+  },
+  actionSection: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flexShrink: 0,
+  },
+  applyButton: {
+    backgroundColor: '#15803D',
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: Radii.sm,
+    minHeight: 36,
+    minWidth: 84,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  applyButtonDisabled: {
+    backgroundColor: '#86EFAC',
+  },
+  applyButtonText: {
+    color: '#FFFFFF',
+    fontSize: Typography.sm,
+    fontWeight: '800',
+  },
+  dismissButton: {
+    padding: 4,
+    marginLeft: 2,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
 });
 
 // ─── First-Time Setup Gate ────────────────────────────────────────────────────
@@ -163,9 +262,31 @@ function AppWithSetupGate() {
 
   // null = loading, true = show setup, false = show main app
   const [showSetup, setShowSetup] = useState<boolean | null>(null);
+  // setupStep: 'profile' | 'backup'
+  const [setupStep, setSetupStep] = useState<'profile' | 'backup'>('profile');
 
   useEffect(() => {
     cleanupOldSeasons();
+    migrateHistoricalFarmerRecords()
+      .then(async result => {
+        await reconcileFarmerIdentityStatuses().catch(() => {});
+        if (result && !result.alreadyMigrated && result.success) {
+          console.log('[MIGRATION] Migration succeeded, queueing and triggering auto-backup to Google Drive...');
+          try {
+            await addToSyncQueue({
+              id: 'migration_v2_sync',
+              seasonId: 'global',
+              operation: 'upsert',
+            });
+            await trySyncNow(true);
+          } catch (syncErr) {
+            console.warn('[MIGRATION] Auto-sync after migration warning:', syncErr);
+          }
+        }
+      })
+      .catch(err => {
+        console.warn('[MIGRATION] Background migration warning:', err);
+      });
   }, []);
 
   useEffect(() => {
@@ -176,22 +297,38 @@ function AppWithSetupGate() {
   }, [settings?.setupCompleted]);
 
   return (
-    <View style={{ flex: 1, backgroundColor: '#0f0f1e' }}>
-      <StatusBar style="light" backgroundColor="#0f0f1e" />
+    <View style={{ flex: 1, backgroundColor: '#F8FAF6' }}>
+      <StatusBar style="dark" backgroundColor="#1B5E20" />
 
-      {/* Screen Content: Loading, Google Mail Sign-in / Setup, or Main App */}
+      {/* Screen Content: Loading, Farmer Profile -> Google Account Setup, or Main App */}
       {showSetup === null ? (
-        <View style={{ flex: 1, backgroundColor: '#0f0f1e' }} />
+        <View style={{ flex: 1, backgroundColor: '#F8FAF6' }} />
       ) : showSetup ? (
-        <BackupSetupScreen
-          onComplete={() => setShowSetup(false)}
-          showSkip={true}
-        />
+        setupStep === 'profile' ? (
+          <FarmerProfileSetupScreen
+            onComplete={() => setSetupStep('backup')}
+            onSkip={() => setSetupStep('backup')}
+          />
+        ) : (
+          <BackupSetupScreen
+            onComplete={() => setShowSetup(false)}
+            showSkip={true}
+          />
+        )
       ) : (
         <Stack>
           <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
+          <Stack.Screen name="new-parchi" options={{ headerShown: false }} />
+          <Stack.Screen name="parchi-detail" options={{ headerShown: false }} />
+          <Stack.Screen name="edit-parchi" options={{ headerShown: false }} />
           <Stack.Screen name="backup-setup" options={{ headerShown: false }} />
+          <Stack.Screen name="backup-restore" options={{ headerShown: false }} />
           <Stack.Screen name="expo-auth-session" options={{ headerShown: false }} />
+          <Stack.Screen name="rate-payment-settings" options={{ headerShown: false }} />
+          <Stack.Screen name="session-settings" options={{ headerShown: false }} />
+          <Stack.Screen name="profile" options={{ headerShown: false }} />
+          <Stack.Screen name="farmers" options={{ headerShown: false }} />
+          <Stack.Screen name="farmer-detail" options={{ headerShown: false }} />
         </Stack>
       )}
 

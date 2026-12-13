@@ -4,13 +4,20 @@
  */
 
 /**
+ * Converts Devanagari numerals (०-९) into ASCII digits (0-9).
+ */
+export const normalizeDigits = (val: string): string => {
+  return (val || '').replace(/[\u0966-\u096F]/g, ch => String(ch.charCodeAt(0) - 0x0966));
+};
+
+/**
  * Farmer Code:
  * - Max 20 characters
  * - Only alphanumeric and common code characters (letters, numbers, hyphens, slashes)
  * - No spaces
  */
 export const sanitizeFarmerCode = (val: string): string => {
-  return val.replace(/[^a-zA-Z0-9\/-]/g, '').slice(0, 20);
+  return normalizeDigits(val).replace(/[^a-zA-Z0-9\/-]/g, '').slice(0, 20);
 };
 
 /**
@@ -31,7 +38,7 @@ export const sanitizeName = (val: string): string => {
  * - Only digits and a single decimal point allowed
  */
 export const sanitizeQuantity = (val: string): string => {
-  let clean = val.replace(/[^0-9.]/g, '');
+  let clean = normalizeDigits(val).replace(/[^0-9.]/g, '');
   const parts = clean.split('.');
   if (parts.length > 2) {
     clean = parts[0] + '.' + parts.slice(1).join('');
@@ -50,7 +57,7 @@ export const sanitizeQuantity = (val: string): string => {
  * - Max 2 decimal places
  */
 export const sanitizeRate = (val: string): string => {
-  let clean = val.replace(/[^0-9.]/g, '');
+  let clean = normalizeDigits(val).replace(/[^0-9.]/g, '');
   const parts = clean.split('.');
   if (parts.length > 2) {
     clean = parts[0] + '.' + parts.slice(1).join('');

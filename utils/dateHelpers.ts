@@ -39,17 +39,47 @@ export const yesterdayFormatted = (): string => {
 };
 
 /**
+ * Strictly parses a DD/MM/YYYY date string (allowing 1- or 2-digit day/month, 4-digit year 1900..2100).
+ * Rejects calendar rollovers such as 29/02/2025 or 31/04/2026.
+ * Returns local midnight timestamp in ms, or `null` if invalid.
+ */
+export const parseDDMMYYYYTimestamp = (value?: string | null): number | null => {
+  if (!value || typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  const parts = trimmed.split('/');
+  if (parts.length !== 3) return null;
+  if (!/^\d{1,2}$/.test(parts[0]) || !/^\d{1,2}$/.test(parts[1]) || !/^\d{4}$/.test(parts[2])) {
+    return null;
+  }
+
+  const dd = parseInt(parts[0], 10);
+  const mm = parseInt(parts[1], 10);
+  const yyyy = parseInt(parts[2], 10);
+
+  if (yyyy < 1900 || yyyy > 2100 || mm < 1 || mm > 12 || dd < 1 || dd > 31) {
+    return null;
+  }
+
+  const dt = new Date(yyyy, mm - 1, dd);
+  if (dt.getFullYear() !== yyyy || dt.getMonth() !== mm - 1 || dt.getDate() !== dd) {
+    return null;
+  }
+  return dt.getTime();
+};
+
+/**
  * Compare two DD/MM/YYYY dates.
  * Returns negative if a < b, 0 if equal, positive if a > b.
+ * Invalid dates never produce NaN and sort consistently after valid dates
+ * (so invalid ticket dates are never falsely treated as <= cutoffDate).
  */
 export const compareDDMMYYYY = (a: string, b: string): number => {
-  const toTimestamp = (s: string) => {
-    const parts = s.split('/');
-    if (parts.length !== 3) return 0;
-    const [dd, mm, yyyy] = parts.map(Number);
-    return new Date(yyyy, mm - 1, dd).getTime();
-  };
-  return toTimestamp(a) - toTimestamp(b);
+  const ta = parseDDMMYYYYTimestamp(a);
+  const tb = parseDDMMYYYYTimestamp(b);
+  if (ta === null && tb === null) return 0;
+  if (ta === null) return 1;
+  if (tb === null) return -1;
+  return ta - tb;
 };
 
 /**
@@ -132,15 +162,17 @@ export const validateFilterDate = (filter: string): DateFilterValidation => {
     const p0 = parseInt(parts[0], 10);
     const p1 = parseInt(parts[1], 10);
 
-    // If second part is 4 digits -> MM/YYYY (e.g. 03/2026)
-    if (parts[1].length === 4) {
+    // If second part is 4 digits or year-like (>=20) with valid month -> MM/YYYY (e.g. 11/2026 or 11/26)
+    const isYearSecond = parts[1].length === 4 || (p1 >= 20 && p0 >= 1 && p0 <= 12);
+    if (isYearSecond) {
       if (isNaN(p0) || p0 < 1 || p0 > 12) {
         return { isValid: false, error: 'अमान्य महीना (महीना 1 से 12 के बीच होना चाहिए)' };
       }
-      if (isNaN(p1) || p1 < 1900 || p1 > 2100) {
+      const fullYear = parts[1].length === 4 ? p1 : p1 + 2000;
+      if (isNaN(fullYear) || fullYear < 1900 || fullYear > 2100) {
         return { isValid: false, error: 'अमान्य साल (उदा. 2024 - 2030)' };
       }
-      return { isValid: true, hint: `${HINDI_MONTHS[p0]} ${p1} की सभी पर्चियां` };
+      return { isValid: true, hint: `${HINDI_MONTHS[p0]} ${fullYear} की सभी पर्चियां` };
     } else {
       // DD/MM (e.g. 01/12)
       if (isNaN(p0) || p0 < 1 || p0 > 31) {
@@ -163,7 +195,8 @@ export const validateFilterDate = (filter: string): DateFilterValidation => {
   if (parts.length === 3) {
     const d = parseInt(parts[0], 10);
     const m = parseInt(parts[1], 10);
-    const y = parseInt(parts[2], 10);
+    let y = parseInt(parts[2], 10);
+    if (y < 100) y += 2000;
 
     if (isNaN(d) || d < 1 || d > 31) {
       return { isValid: false, error: 'अमान्य दिन (दिन 1 से 31 के बीच होना चाहिए)' };
@@ -171,8 +204,8 @@ export const validateFilterDate = (filter: string): DateFilterValidation => {
     if (isNaN(m) || m < 1 || m > 12) {
       return { isValid: false, error: 'अमान्य महीना (महीना 1 से 12 के बीच होना चाहिए)' };
     }
-    if (isNaN(y) || parts[2].length !== 4 || y < 1900 || y > 2100) {
-      return { isValid: false, error: 'अमान्य साल (4 अंकों का साल, उदा. 2025)' };
+    if (isNaN(y) || y < 1900 || y > 2100) {
+      return { isValid: false, error: 'अमान्य साल (उदा. 2025)' };
     }
     const maxDays = new Date(y, m, 0).getDate();
     if (d > maxDays) {
@@ -187,53 +220,91 @@ export const validateFilterDate = (filter: string): DateFilterValidation => {
 /**
  * Matches a ticket date (DD/MM/YYYY) against the validated filter string.
  * Supports:
- * - "03/2026" or "3/2026" -> matches all records in March 2026
+ * - "11/2026" or "11/26" -> matches all records in November 2026
  * - "01/12" or "1/12" -> matches all records on 1st December
  * - "15/03/2026" -> matches exact date
- * - "2026" -> matches all records in year 2026
- * - "15" -> matches all records on the 15th
+ * - "2025" or "2026" -> matches all records in that year
+ * - "1" or "12" -> matches all records on that day of month (e.g. 1st or 12th)
  */
 export const matchFilterDate = (ticketDate: string, filter: string): boolean => {
-  if (!ticketDate || !filter) return true;
-  const f = filter.trim();
+  const f = typeof filter === 'string' ? filter.trim() : '';
   if (!f) return true;
+  if (!ticketDate || typeof ticketDate !== 'string') return false;
 
-  const [tDStr, tMStr, tYStr] = ticketDate.split('/');
-  if (!tDStr || !tMStr || !tYStr) return ticketDate.includes(f);
+  const tParts = ticketDate.trim().split('/');
+  if (tParts.length !== 3) return false;
+  const [tDStr, tMStr, tYStr] = tParts;
+  if (!/^\d{1,2}$/.test(tDStr) || !/^\d{1,2}$/.test(tMStr) || !/^\d{4}$/.test(tYStr)) {
+    return false;
+  }
+  if (parseDDMMYYYYTimestamp(ticketDate) === null) {
+    return false;
+  }
 
   const tD = parseInt(tDStr, 10);
   const tM = parseInt(tMStr, 10);
   const tY = parseInt(tYStr, 10);
 
+  if (/[^\d/]/.test(f)) return false;
   const parts = f.split('/').map(p => p.trim());
 
   if (parts.length === 3) {
+    if (!/^\d{1,2}$/.test(parts[0]) || !/^\d{1,2}$/.test(parts[1]) || !/^\d{2,4}$/.test(parts[2])) {
+      return false;
+    }
     const d = parseInt(parts[0], 10);
     const m = parseInt(parts[1], 10);
-    const y = parseInt(parts[2], 10);
-    return tD === d && tM === m && tY === y;
+    if (parts[2].length === 4) {
+      const y = parseInt(parts[2], 10);
+      if (parseDDMMYYYYTimestamp(`${d}/${m}/${y}`) === null) return false;
+      return tD === d && tM === m && tY === y;
+    }
+    if (parts[2].length === 2) {
+      const y = 2000 + parseInt(parts[2], 10);
+      if (parseDDMMYYYYTimestamp(`${d}/${m}/${y}`) === null) return false;
+      return tD === d && tM === m && (tY === y || tYStr.endsWith(parts[2]));
+    }
+    return false;
   }
 
   if (parts.length === 2) {
+    if (!/^\d{1,2}$/.test(parts[0]) || !/^\d{1,4}$/.test(parts[1])) {
+      return false;
+    }
     const p0 = parseInt(parts[0], 10);
     const p1 = parseInt(parts[1], 10);
-    // If second part is 4 digits -> MM/YYYY
-    if (parts[1].length === 4) {
-      return tM === p0 && tY === p1;
+    // If second part is year (4 digits like 2026, or 2 digits >=20 when p0 <= 12) -> MM/YYYY or MM/YY
+    if (parts[1].length === 4 || (parts[1].length === 2 && p1 >= 20 && p0 >= 1 && p0 <= 12)) {
+      if (p0 < 1 || p0 > 12) return false;
+      if (parts[1].length === 4) {
+        if (p1 < 1900 || p1 > 2100) return false;
+        return tM === p0 && tY === p1;
+      }
+      const yearToMatch = p1 + 2000;
+      return tM === p0 && (tY === yearToMatch || tYStr.endsWith(parts[1]));
     }
-    // Else DD/MM
+    // Else DD/MM (only 1- or 2-digit month)
+    if (parts[1].length > 2 || p0 < 1 || p0 > 31 || p1 < 1 || p1 > 12) return false;
+    if (p1 === 2 && p0 > 29) return false;
+    if ([4, 6, 9, 11].includes(p1) && p0 > 30) return false;
     return tD === p0 && tM === p1;
   }
 
   if (parts.length === 1) {
+    // 4 digits -> full year (e.g. 2025)
     if (f.length === 4) {
-      return tY === parseInt(f, 10);
+      const y = parseInt(f, 10);
+      if (isNaN(y) || y < 1900 || y > 2100) return false;
+      return tY === y;
     }
-    const d = parseInt(f, 10);
-    if (!isNaN(d)) {
-      return tD === d;
+    // 1 or 2 digits -> day of month (e.g. 1, 12)
+    if (f.length <= 2) {
+      const d = parseInt(f, 10);
+      if (!isNaN(d) && d >= 1 && d <= 31) {
+        return tD === d;
+      }
     }
   }
 
-  return ticketDate.includes(f);
+  return false;
 };

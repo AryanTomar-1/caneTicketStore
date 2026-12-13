@@ -1,50 +1,84 @@
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
-  ActivityIndicator,
-  Alert,
-  Animated,
-  KeyboardAvoidingView,
-  Modal,
-  PanResponder,
-  Platform,
-  ScrollView,
-  StyleSheet,
+  View,
   Text,
+  StyleSheet,
+  ScrollView,
   TextInput,
   TouchableOpacity,
-  View,
+  ActivityIndicator,
+  Animated,
+  StatusBar,
+  Alert,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { useIsFocused } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useRouter, useFocusEffect } from 'expo-router';
+import { useIsFocused } from '@react-navigation/native';
 import * as Haptics from 'expo-haptics';
 import * as Speech from 'expo-speech';
-import { ExpoSpeechRecognitionModule, useSpeechRecognitionEvent } from 'expo-speech-recognition';
-
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import BatchEntryScreen from '../../components/BatchEntryScreen';
+import { ExpoSpeechRecognitionModule, useSpeechRecognitionEvent } from 'expo-speech-recognition';
+import {
+  getVoiceLanguage,
+  claimVoiceSession,
+  isVoiceSessionOwner,
+  releaseVoiceSession,
+  stopVoiceSession,
+} from '../../components/VoiceMicButton';
+import { matchesSearchQuery } from '../../utils/transliterate';
+
+import { Colors, Typography, Spacing, Radii, Shadows } from '../../constants/theme';
 import SeasonSelector from '../../components/SeasonSelector';
 import ProfileSidebar from '../../components/ProfileSidebar';
-import { STEPS, Step } from '../../constants/steps';
+import KisanHisaabSection from '../../components/KisanHisaabSection';
 import { useSeason } from '../../context/SeasonContext';
 import { useBackup } from '../../context/BackupContext';
-import { useMicPulse, useSpeakerPulse } from '../../hooks/useMicPulse';
-import { useKeyboard } from '../../hooks/useKeyboard';
-import { FormData, RecentFarmer } from '../../types';
-import { formatDateInput, isValidDate, todayFormatted, yesterdayFormatted } from '../../utils/dateHelpers';
-import { sanitizeComment, sanitizeFarmerCode, sanitizeName, sanitizeQuantity } from '../../utils/inputSanitizers';
-import { checkDuplicate, getRecentFarmers, getTicketByFarmer_code, saveTicket } from '../../utils/storage';
+import {
+  getRecentFarmers,
+  getTicketsBySeason,
+  getMillPaymentSettings,
+  getCaneRate,
+  getFarmerProfile,
+} from '../../utils/storage';
+import { compareDDMMYYYY } from '../../utils/dateHelpers';
+import { RecentFarmer, Ticket, FarmerProfile } from '../../types';
 
-export default function VoiceInputScreen(): React.ReactElement {
+function getFarmerAvatarText(name: string): string {
+  if (!name || !name.trim()) return '?';
+  const trimmed = name.trim();
+  if (/^[\u0900-\u097F]/.test(trimmed)) {
+    if (trimmed.length >= 3 && (trimmed[1] === '\u094D' || trimmed[2] === '\u094D')) {
+      return trimmed.slice(0, 3);
+    }
+    return trimmed.slice(0, 2);
+  }
+  return trimmed.slice(0, 2).toUpperCase();
+}
+
+export default function HomeScreen(): React.ReactElement {
   const insets = useSafeAreaInsets();
+  const router = useRouter();
   const isFocused = useIsFocused();
   const { selectedSeason } = useSeason();
-  const { keyboardHeight } = useKeyboard();
-  const { enqueueSave, syncState, settings: backupSettings } = useBackup();
-  const [showSidebar, setShowSidebar] = useState(false);
-  const mainScrollRef = useRef<ScrollView>(null);
+  const { syncState, settings: backupSettings } = useBackup();
 
-  // ── Speaker / TTS Audio toggle ─────────────────────────────────────────────
+  const [showSidebar, setShowSidebar] = useState<boolean>(false);
+  const [recentFarmers, setRecentFarmers] = useState<RecentFarmer[]>([]);
+  const [tickets, setTickets] = useState<Ticket[]>([]);
+  const [farmerProfile, setFarmerProfile] = useState<FarmerProfile | null>(null);
+  const [currentSeasonRate, setCurrentSeasonRate] = useState<number>(0);
+  const [seasonStats, setSeasonStats] = useState<{ totalTickets: number; totalQuantity: number }>({
+    totalTickets: 0,
+    totalQuantity: 0,
+  });
+  const [receivedPayment, setReceivedPayment] = useState<number>(0);
+  const [pendingPayment, setPendingPayment] = useState<number>(0);
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [isSearchListening, setIsSearchListening] = useState<boolean>(false);
+  const [isLoading, setIsLoading] = useState<boolean>(true);
+
+  // ── Speaker / Audio toggle ─────────────────────────────────────────────────
   const [isSpeakerEnabled, setIsSpeakerEnabled] = useState<boolean>(true);
   const isSpeakerEnabledRef = useRef<boolean>(true);
   const [speakerToast, setSpeakerToast] = useState<string | null>(null);
@@ -81,1972 +115,1006 @@ export default function VoiceInputScreen(): React.ReactElement {
 
     if (!nextState) {
       Speech.stop();
-      setIsSpeaking(false);
-      speaker.stop();
-    } else {
-      if (currentStepDef) {
-        speakText(currentStepDef.speak, true);
-      }
     }
   };
 
-  // ── Mode toggle ────────────────────────────────────────────────────────────
-  const [mode, setMode] = useState<'single' | 'batch'>('single');
-
-  // ── Step management (0..6 = form steps, 7 = confirmation / review screen) ─
-  const [currentStep, setCurrentStep] = useState<number>(0);
-
-  // ── Form State ─────────────────────────────────────────────────────────────
-  const [formData, setFormData] = useState<FormData>({
-    farmer_code: '',
-    name: '',
-    fatherName: '',
-    caneOwner: '',
-    date: '',
-    quantity: '',
-    comment: '',
-  });
-
-  const [inputValue, setInputValue] = useState<string>('');
-  const [isSpeaking, setIsSpeaking] = useState<boolean>(false);
-  const [isListening, setIsListening] = useState<boolean>(false);
-  const [micError, setMicError] = useState<string>('');
-  const [recognizedText, setRecognizedText] = useState<string>('');
-
-  // ── Lookup modal for found farmer ──────────────────────────────────────────
-  const [showFarmerModal, setShowFarmerModal] = useState(false);
-  const [foundPerson, setFoundPerson] = useState<{ name: string; fatherName: string } | null>(null);
-
-  // ── Owner step radio ───────────────────────────────────────────────────────
-  const [ownerType, setOwnerType] = useState<'self' | 'other' | null>(null);
-
-  // ── Recent farmers ─────────────────────────────────────────────────────────
-  const [recentFarmers, setRecentFarmers] = useState<RecentFarmer[]>([]);
-
-  // ── Saving states ──────────────────────────────────────────────────────────
-  const [isLoading, setIsLoading] = useState<boolean>(false);
-  const [savedSuccess, setSavedSuccess] = useState<boolean>(false);
-  const isSavingRef = useRef<boolean>(false);
-
-  // ── Animations ─────────────────────────────────────────────────────────────
-  const mic = useMicPulse();
-  const speaker = useSpeakerPulse();
-  const stepScrollRef = useRef<ScrollView>(null);
-
-  // ── STT listeners (gated by focus and single mode) ─────────────────────────
-  useSpeechRecognitionEvent('start', () => {
-    if (!isFocused || mode !== 'single') return;
-    setIsListening(true);
-    setMicError('');
-    setRecognizedText('');
-  });
-
-  useSpeechRecognitionEvent('end', () => {
-    if (!isFocused || mode !== 'single') return;
-    setIsListening(false);
-    mic.stop();
-  });
-
-  useSpeechRecognitionEvent('result', (event) => {
-    if (!isFocused || mode !== 'single') return;
-    const result = event.results[0]?.transcript ?? '';
-    if (result) {
-      const cleaned = cleanForStep(result, currentStep);
-      setInputValue(cleaned);
-      setRecognizedText(cleaned);
-    }
-  });
-
-  useSpeechRecognitionEvent('error', (event) => {
-    if (!isFocused || mode !== 'single') return;
-    setIsListening(false);
-    mic.stop();
-    if (event.error !== 'no-speech') {
-      setMicError('माइक त्रुटि। पुनः प्रयास करें।');
-    }
-  });
+  // ── Speech Recognition for Search ──────────────────────────────────────────
+  const voiceSessionId = React.useId();
 
   useEffect(() => {
-    if (isFocused && mode === 'single') {
-      loadRecentFarmers();
-      if (currentStep < STEPS.length) {
-        setTimeout(() => speakText(STEPS[currentStep].speak), 600);
-      }
+    if (!isFocused && isVoiceSessionOwner(voiceSessionId)) {
+      stopVoiceSession(voiceSessionId);
+      setIsSearchListening(false);
     }
+  }, [isFocused, voiceSessionId]);
+
+  useEffect(() => {
     return () => {
-      speaker.stop();
-      mic.stop();
-      Speech.stop();
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isFocused, mode]);
-
-  // Keep input value in sync when changing steps
-  useEffect(() => {
-    if (currentStep < STEPS.length) {
-      const stepKey = STEPS[currentStep].key;
-      const existing = formData[stepKey] || '';
-      setInputValue(existing);
-      setRecognizedText('');
-      if (stepKey === 'caneOwner') {
-        if (existing === 'मेरा गन्ना') setOwnerType('self');
-        else if (existing) setOwnerType('other');
-        else setOwnerType(null);
+      if (isVoiceSessionOwner(voiceSessionId)) {
+        stopVoiceSession(voiceSessionId);
+      } else {
+        releaseVoiceSession(voiceSessionId);
       }
-      // Scroll horizontal progress bar to keep current step visible
-      stepScrollRef.current?.scrollTo({ x: currentStep * 75, animated: true });
+    };
+  }, [voiceSessionId]);
+
+  useSpeechRecognitionEvent('start', () => {
+    if (!isFocused || !isVoiceSessionOwner(voiceSessionId)) return;
+    setIsSearchListening(true);
+  });
+  useSpeechRecognitionEvent('end', () => {
+    if (!isVoiceSessionOwner(voiceSessionId)) return;
+    releaseVoiceSession(voiceSessionId);
+    setIsSearchListening(false);
+  });
+  useSpeechRecognitionEvent('result', event => {
+    if (!isFocused || !isVoiceSessionOwner(voiceSessionId)) return;
+    const text = event.results[0]?.transcript ?? '';
+    if (text) {
+      setSearchQuery(text);
     }
-  }, [currentStep, formData]);
+  });
+  useSpeechRecognitionEvent('error', () => {
+    if (!isVoiceSessionOwner(voiceSessionId)) return;
+    releaseVoiceSession(voiceSessionId);
+    setIsSearchListening(false);
+  });
 
-  const loadRecentFarmers = async () => {
-    const recent = await getRecentFarmers(6);
-    setRecentFarmers(recent);
-  };
-
-  // ── Apply recent farmer chip ───────────────────────────────────────────────
-  const applyRecentFarmer = (farmer: RecentFarmer) => {
-    setFormData(prev => ({
-      ...prev,
-      farmer_code: farmer.farmer_code,
-      name: farmer.name,
-      fatherName: farmer.fatherName,
-    }));
-    setCurrentStep(3); // Jump to caneOwner step
-    Haptics.selectionAsync();
-    setTimeout(() => speakText(`${farmer.name} चुने गए। ${STEPS[3].speak}`), 300);
-  };
-
-  const cleanForStep = (text: string, stepIndex: number): string => {
-    if (stepIndex >= STEPS.length) return text;
-    const key = STEPS[stepIndex].key;
-    if (key === 'farmer_code') return sanitizeFarmerCode(text);
-    if (key === 'name' || key === 'fatherName' || key === 'caneOwner') return sanitizeName(text);
-    if (key === 'quantity') return sanitizeQuantity(text);
-    if (key === 'date') return formatDateInput(text.replace(/\D/g, ''));
-    if (key === 'comment') return sanitizeComment(text);
-    return text.trim();
-  };
-
-  // ── TTS ────────────────────────────────────────────────────────────────────
-  const speakText = (text: string, force: boolean = false): void => {
-    if (!isSpeakerEnabledRef.current && !force) return;
-    Speech.stop();
-    setIsSpeaking(true);
-    speaker.start();
-    Speech.speak(text, {
-      language: 'hi-IN',
-      pitch: 1.0,
-      rate: 0.88,
-      onDone: () => { setIsSpeaking(false); speaker.stop(); },
-      onError: () => { setIsSpeaking(false); speaker.stop(); },
-      onStopped: () => { setIsSpeaking(false); speaker.stop(); },
-    });
-  };
-
-  // ── STT ────────────────────────────────────────────────────────────────────
-  const startListening = async (): Promise<void> => {
-    Speech.stop();
-    setIsSpeaking(false);
-    speaker.stop();
-    setMicError('');
-    setRecognizedText('');
+  const handleToggleVoiceSearch = async () => {
+    if (isVoiceSessionOwner(voiceSessionId) && isSearchListening) {
+      stopVoiceSession(voiceSessionId);
+      setIsSearchListening(false);
+      return;
+    }
     try {
       const { granted } = await ExpoSpeechRecognitionModule.requestPermissionsAsync();
       if (!granted) {
-        setMicError('माइक की अनुमति नहीं दी गई। सेटिंग में जाकर अनुमति दें।');
-        return;
-      }
-      ExpoSpeechRecognitionModule.start({ lang: 'hi-IN', interimResults: true });
-      mic.start();
-    } catch {
-      setMicError('माइक शुरू नहीं हो सका। पुनः प्रयास करें।');
-    }
-  };
-
-  const stopListening = async (): Promise<void> => {
-    ExpoSpeechRecognitionModule.stop();
-    setIsListening(false);
-    mic.stop();
-  };
-
-  const micPanResponder = PanResponder.create({
-    onStartShouldSetPanResponder: () => true,
-    onPanResponderGrant: () => { startListening(); },
-    onPanResponderRelease: () => { stopListening(); },
-    onPanResponderTerminate: () => { stopListening(); },
-  });
-
-  // ── Farmer lookup by code from history ─────────────────────────────────────
-  const findFarmer = async (farmer_code: string) => {
-    if (!farmer_code.trim()) return;
-    try {
-      const data = await getTicketByFarmer_code(farmer_code);
-      if (!data || data.length === 0) {
-        setCurrentStep(1);
-        setTimeout(() => speakText(STEPS[1].speak), 400);
-        return;
-      }
-      const uniqueNames = [...new Set(data.map(t => t.name))];
-      if (uniqueNames.length === 1) {
-        const person = data.find(t => t.name === uniqueNames[0]);
-        if (person) {
-          setFoundPerson({ name: person.name, fatherName: person.fatherName });
-          setFormData(prev => ({ ...prev, farmer_code }));
-          setShowFarmerModal(true);
-          speakText(`${person.name} मिले। क्या यह सही है?`);
-        }
-      } else {
-        setFormData(prev => ({ ...prev, farmer_code }));
-        setCurrentStep(1);
-        speakText(STEPS[1].speak);
-      }
-    } catch {
-      setCurrentStep(1);
-      setTimeout(() => speakText(STEPS[1].speak), 400);
-    }
-  };
-
-  // ── Date input handler ─────────────────────────────────────────────────────
-  const handleDateChange = (text: string): void => {
-    if (text.length < inputValue.length) {
-      const stripped = text.endsWith('/') ? text.slice(0, -1) : text;
-      setInputValue(stripped);
-      return;
-    }
-    setInputValue(formatDateInput(text));
-  };
-
-  const handleInputChange = (text: string): void => {
-    if (currentStep >= STEPS.length) {
-      setInputValue(text);
-      return;
-    }
-    const key = STEPS[currentStep].key;
-    if (key === 'date') {
-      handleDateChange(text);
-    } else if (key === 'farmer_code') {
-      setInputValue(sanitizeFarmerCode(text));
-    } else if (key === 'name' || key === 'fatherName' || key === 'caneOwner') {
-      setInputValue(sanitizeName(text));
-    } else if (key === 'quantity') {
-      setInputValue(sanitizeQuantity(text));
-    } else if (key === 'comment') {
-      setInputValue(sanitizeComment(text));
-    } else {
-      setInputValue(text);
-    }
-  };
-
-  // ── Navigation Between Steps ───────────────────────────────────────────────
-  const handleBack = (): void => {
-    if (currentStep > 0) {
-      const prevStep = currentStep - 1;
-      setCurrentStep(prevStep);
-      setTimeout(() => speakText(STEPS[prevStep].speak), 300);
-      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    }
-  };
-
-  const handleNext = (): void => {
-    if (currentStep >= STEPS.length) return;
-
-    const step = STEPS[currentStep];
-    const value = inputValue.trim();
-
-    // Validation for Cane Owner
-    if (step.key === 'caneOwner') {
-      if (!ownerType) {
-        Alert.alert('आवश्यक', 'कृपया गन्ने के मालिक का विकल्प चुनें।');
-        return;
-      }
-      if (ownerType === 'other' && !value) {
-        Alert.alert('आवश्यक', 'मालिक का नाम दर्ज करें।');
-        return;
-      }
-    } else if (step.key !== 'comment' && !value) {
-      Alert.alert('आवश्यक', `कृपया ${step.labelHindi} दर्ज करें।`);
-      return;
-    }
-
-    // Validation for Date
-    if (step.key === 'date') {
-      if (value.length < 10) {
-        Alert.alert('अधूरी तारीख', 'कृपया पूरी तारीख दर्ज करें: DD/MM/YYYY');
-        return;
-      }
-      if (!isValidDate(value)) {
-        Alert.alert('गलत तारीख', `"${value}" सही तारीख नहीं है।\nकृपया सही तारीख दर्ज करें।`);
-        return;
-      }
-      const selectedYear = selectedSeason.split('-');
-      const fullDate = value.split('/');
-      if (selectedYear[0] !== fullDate[2] && selectedYear[1] !== fullDate[2]) {
-        speakText('यह टिकट इस सीजन में दर्ज नहीं हो सकता।');
-        Alert.alert('गलत वर्ष', `"${value}" इस सीजन (${selectedSeason}) के लिए मान्य नहीं है।`);
-        return;
-      }
-    }
-
-    // Validation for Quantity
-    if (step.key === 'quantity') {
-      const num = parseFloat(value);
-      if (isNaN(num) || num <= 0) {
-        Alert.alert('गलत मात्रा', 'मात्रा 0 से अधिक सही संख्या होनी चाहिए।');
-        return;
-      }
-    }
-
-    if (isListening) stopListening();
-
-    const finalVal = step.key === 'caneOwner' && ownerType === 'self' ? 'मेरा गन्ना' : value;
-    setFormData(prev => ({ ...prev, [step.key]: finalVal }));
-    Haptics.selectionAsync();
-
-    // If farmer code step, auto lookup from previous records
-    if (step.key === 'farmer_code') {
-      findFarmer(finalVal);
-      return;
-    }
-
-    // Move to next step or Completion Screen
-    if (currentStep < STEPS.length - 1) {
-      const next = currentStep + 1;
-      setCurrentStep(next);
-      setTimeout(() => speakText(STEPS[next].speak), 350);
-    } else {
-      // Step 6 completed -> Move to completion / review screen (index 7)
-      setCurrentStep(STEPS.length);
-      setTimeout(() => speakText('सभी विवरण दर्ज हो गए हैं। कृपया समीक्षा करें और पर्ची सेव करें।'), 300);
-    }
-  };
-
-  // ── Reset Form ─────────────────────────────────────────────────────────────
-  const resetForm = (): void => {
-    isSavingRef.current = false;
-    setIsLoading(false);
-    setSavedSuccess(false);
-    setCurrentStep(0);
-    setFormData({
-      farmer_code: '',
-      name: '',
-      fatherName: '',
-      caneOwner: '',
-      date: '',
-      quantity: '',
-      comment: '',
-    });
-    setInputValue('');
-    setRecognizedText('');
-    setMicError('');
-    setOwnerType(null);
-    setTimeout(() => speakText(STEPS[0].speak), 300);
-  };
-
-  // ── Save Ticket to Storage ─────────────────────────────────────────────────
-  const handleSaveTicket = async (): Promise<void> => {
-    if (isSavingRef.current || isLoading || savedSuccess) return;
-    isSavingRef.current = true;
-    setIsLoading(true);
-    try {
-      const dup = await checkDuplicate(formData.name.trim(), formData.date.trim());
-      if (dup) {
         Alert.alert(
-          'डुप्लीकेट रिकॉर्ड',
-          `"${formData.name.trim()}" का ${formData.date.trim()} को रिकॉर्ड पहले से मौजूद है।\nक्या आप फिर भी सहेजना चाहते हैं?`,
-          [
-            {
-              text: 'रद्द करें',
-              style: 'cancel',
-              onPress: () => {
-                isSavingRef.current = false;
-                setIsLoading(false);
-              },
-            },
-            {
-              text: 'फिर भी सहेजें',
-              style: 'destructive',
-              onPress: performSave,
-            },
-          ]
+          'माइक्रोफ़ोन अनुमति आवश्यक है',
+          'आवाज से किसान खोजने के लिए माइक्रोफ़ोन की अनुमति चाहिए। कृपया अपने फ़ोन की सेटिंग्स में जाकर Smart Kissan को माइक्रोफ़ोन अनुमति दें।'
         );
         return;
       }
-      await performSave();
-    } catch (e: any) {
-      const msg = e instanceof Error ? e.message : 'सहेजने में समस्या।';
-      Alert.alert('त्रुटि', msg);
-      isSavingRef.current = false;
-      setIsLoading(false);
+      claimVoiceSession(voiceSessionId, () => setIsSearchListening(false));
+      setIsSearchListening(true);
+      await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      ExpoSpeechRecognitionModule.start({ lang: getVoiceLanguage(), interimResults: true });
+    } catch (e) {
+      console.warn('Voice search error:', e);
+      releaseVoiceSession(voiceSessionId);
+      setIsSearchListening(false);
     }
   };
 
-  const performSave = async () => {
-    isSavingRef.current = true;
-    setIsLoading(true);
+  // ── Data Loading ───────────────────────────────────────────────────────────
+  const loadDashboardData = useCallback(async () => {
     try {
-      const savedTicket = await saveTicket({
-        farmer_code: formData.farmer_code.trim(),
-        name: formData.name.trim(),
-        fatherName: formData.fatherName.trim(),
-        caneOwner: formData.caneOwner.trim() || 'मेरा गन्ना',
-        date: formData.date.trim(),
-        quantity: parseFloat(formData.quantity),
-        comment: formData.comment.trim(),
+      setIsLoading(true);
+
+      // Load all dashboard dependencies in parallel and derive season stats
+      // directly from seasonTickets to avoid reading/parsing the season key twice.
+      const [prof, recent, seasonTickets, caneRateStr, millSettings] = await Promise.all([
+        getFarmerProfile(),
+        getRecentFarmers(4),
+        getTicketsBySeason(selectedSeason),
+        getCaneRate(selectedSeason),
+        getMillPaymentSettings(selectedSeason),
+      ]);
+
+      setFarmerProfile(prof);
+      setRecentFarmers(recent);
+      setTickets(seasonTickets);
+
+      const totalQuantity = seasonTickets.reduce((sum, t) => sum + (Number(t.quantity) || 0), 0);
+      setSeasonStats({
+        totalTickets: seasonTickets.length,
+        totalQuantity,
       });
 
-      setSavedSuccess(true);
-      setIsLoading(false);
-      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      speakText('पर्ची सफलतापूर्वक सेव हो गई!');
-      await loadRecentFarmers();
+      const rateVal = parseFloat(caneRateStr) || 0;
+      setCurrentSeasonRate(rateVal);
 
-      // ── Cloud backup: fire-and-forget, never blocks save ──────────────────
-      // enqueueSave is a no-op if backup is disabled
-      enqueueSave(savedTicket.id, savedTicket.seasonId).catch(() => {});
+      let received = 0;
+      let pending = 0;
 
-      setTimeout(() => {
-        setSavedSuccess(false);
-        isSavingRef.current = false;
-        resetForm();
-      }, 2200);
-    } catch (e: any) {
-      const msg = e instanceof Error ? e.message : 'सहेजने में समस्या।';
-      Alert.alert('त्रुटि', msg);
-      isSavingRef.current = false;
+      if (rateVal > 0) {
+        seasonTickets.forEach(t => {
+          const qty = t.quantity || 0;
+          const amt = qty * rateVal;
+          if (
+            millSettings?.paidUntilDate &&
+            compareDDMMYYYY(t.date, millSettings.paidUntilDate) <= 0
+          ) {
+            received += amt;
+          } else {
+            pending += amt;
+          }
+        });
+      }
+
+      setReceivedPayment(received);
+      setPendingPayment(pending);
+    } catch (err) {
+      console.error('Error loading dashboard data:', err);
+    } finally {
       setIsLoading(false);
+    }
+  }, [selectedSeason]);
+
+  useFocusEffect(
+    useCallback(() => {
+      loadDashboardData();
+    }, [loadDashboardData])
+  );
+
+  // ── Unique Farmers for Search Matching ─────────────────────────────────────
+  const allFarmers = useMemo(() => {
+    const map = new Map<string, RecentFarmer>();
+    recentFarmers.forEach(rf => {
+      if (rf.farmer_code) map.set(rf.farmer_code, rf);
+    });
+    tickets.forEach(t => {
+      if (t.farmer_code && !map.has(t.farmer_code)) {
+        map.set(t.farmer_code, {
+          farmer_code: t.farmer_code,
+          name: t.name || '',
+          fatherName: t.fatherName || '',
+          lastUsedAt: new Date().toISOString(),
+        });
+      }
+    });
+    return Array.from(map.values());
+  }, [tickets, recentFarmers]);
+
+  const matchingFarmers = useMemo(() => {
+    if (!searchQuery.trim()) return [];
+    const q = searchQuery.trim();
+    return allFarmers.filter(
+      f =>
+        matchesSearchQuery(f.name, q) ||
+        matchesSearchQuery(f.farmer_code, q) ||
+        matchesSearchQuery(f.fatherName, q)
+    );
+  }, [allFarmers, searchQuery]);
+
+  // ── Sync Banner Info ───────────────────────────────────────────────────────
+  const syncBannerText = useMemo(() => {
+    if (syncState.status === 'syncing') {
+      return { title: 'डेटा सिंक हो रहा है...', subtitle: 'कृपया प्रतीक्षा करें', isSyncing: true };
+    }
+    if (backupSettings?.enabled && backupSettings?.googleEmail) {
+      return {
+        title: 'डेटा सुरक्षित (Google Drive बैकअप सक्रिय)',
+        subtitle: 'अभी-अभी सिंक हुआ',
+        isSyncing: false,
+      };
+    }
+    if (backupSettings?.enabled) {
+      return {
+        title: 'डेटा सुरक्षित (स्थानीय बैकअप सक्रिय)',
+        subtitle: 'सुरक्षित',
+        isSyncing: false,
+      };
+    }
+    return {
+      title: 'डेटा सुरक्षित (Google Drive बैकअप जोड़ें)',
+      subtitle: 'सेटअप करें',
+      isSyncing: false,
+    };
+  }, [syncState.status, backupSettings]);
+
+  const handleOpenParchi = (farmer?: RecentFarmer) => {
+    if (farmer) {
+      router.push({
+        pathname: '/new-parchi' as any,
+        params: {
+          farmer_code: farmer.farmer_code,
+          name: farmer.name,
+          fatherName: farmer.fatherName || '',
+        },
+      });
+    } else {
+      router.push('/new-parchi' as any);
     }
   };
 
-
-  const isCompletionScreen = currentStep >= STEPS.length;
-  const currentStepDef: Step | undefined = !isCompletionScreen ? STEPS[currentStep] : undefined;
-  const progressPercent = Math.min(((currentStep) / STEPS.length) * 100, 100);
-
   return (
-    <KeyboardAvoidingView
-      style={{ flex: 1 }}
-      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-    >
-      <View style={[styles.safe, { paddingTop: Math.max(insets.top, 10) }]}>
-        {/* ── 1. HEADER ── */}
-        <View style={styles.header}>
-          <View style={styles.headerTop}>
-            <View style={styles.titleGroup}>
-              <Ionicons name="document-text" size={20} color="#f0a500" />
-              <Text style={styles.appTitle}>रिकॉर्ड जोड़ें</Text>
-            </View>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              <SeasonSelector prefix="सीजन: " />
-              {/* Profile / Backup Icon */}
-              <TouchableOpacity
-                onPress={() => setShowSidebar(true)}
-                style={styles.profileIconBtn}
-                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                activeOpacity={0.7}
-              >
-                <Ionicons name="person-circle-outline" size={26} color="#f0a500" />
-                {/* Backup status dot */}
-                {backupSettings.enabled && (
-                  <View style={[
-                    styles.backupDot,
-                    syncState.status === 'idle' ? styles.backupDotGreen :
-                    syncState.status === 'syncing' || syncState.status === 'pending' ? styles.backupDotAmber :
-                    syncState.status === 'failed' || syncState.status === 'auth_required' ? styles.backupDotRed :
-                    styles.backupDotGray
-                  ]} />
-                )}
-              </TouchableOpacity>
-            </View>
+    <View style={[styles.container, { paddingTop: Math.max(insets.top, 12) }]}>
+      <StatusBar barStyle="dark-content" backgroundColor="#F8FAF6" />
+
+      {/* ── Speaker Toast Notification ── */}
+      {speakerToast && (
+        <View style={styles.toastBanner}>
+          <Ionicons
+            name={isSpeakerEnabled ? 'volume-high' : 'volume-mute'}
+            size={16}
+            color={isSpeakerEnabled ? '#16A34A' : '#EF4444'}
+          />
+          <Text style={styles.toastText}>{speakerToast}</Text>
+        </View>
+      )}
+
+      {/* ── 1. HEADER ── */}
+      <View style={styles.header}>
+        <View style={styles.headerLeft}>
+          <View style={styles.logoCircle}>
+            <Text style={styles.logoEmoji}>🌾</Text>
           </View>
-
-          {/* Speaker Status Toast Notification */}
-          {speakerToast && (
-            <View style={[
-              styles.speakerToastBanner,
-              !isSpeakerEnabled && styles.speakerToastBannerMuted
-            ]}>
-              <Text style={styles.speakerToastText}>{speakerToast}</Text>
-            </View>
-          )}
-
-          {/* ── 2. ENTRY TYPE (Segmented Control) ── */}
-          <View style={styles.segmentedControl}>
-            <TouchableOpacity
-              style={[styles.segmentBtn, mode === 'single' && styles.segmentBtnActive]}
-              onPress={() => {
-                if (mode !== 'single') {
-                  setMode('single');
-                  resetForm();
-                }
-              }}
-              activeOpacity={0.8}
-            >
-              <Ionicons
-                name="mic"
-                size={16}
-                color={mode === 'single' ? '#0f172a' : '#94a3b8'}
-              />
-              <Text style={[styles.segmentBtnText, mode === 'single' && styles.segmentBtnTextActive]}>
-                सिंगल पर्ची
-              </Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={[styles.segmentBtn, mode === 'batch' && styles.segmentBtnActive]}
-              onPress={() => {
-                if (mode !== 'batch') {
-                  setMode('batch');
-                  Speech.stop();
-                }
-              }}
-              activeOpacity={0.8}
-            >
-              <Ionicons
-                name="layers-outline"
-                size={16}
-                color={mode === 'batch' ? '#0f172a' : '#94a3b8'}
-              />
-              <Text style={[styles.segmentBtnText, mode === 'batch' && styles.segmentBtnTextActive]}>
-                बैच पर्चियां
-              </Text>
-            </TouchableOpacity>
+          <View style={{ flexShrink: 1 }}>
+            <Text style={styles.brandTitle} numberOfLines={1}>स्मार्ट किसान</Text>
+            <Text style={styles.brandSubtitle}>होम</Text>
           </View>
         </View>
 
-        {/* ── BATCH ENTRY MODE ── */}
-        {mode === 'batch' ? (
-          <BatchEntryScreen onSaved={loadRecentFarmers} />
-        ) : (
-          /* ── SINGLE PERCHI / VOICE FLOW ── */
-          <ScrollView
-            ref={mainScrollRef}
-            contentContainerStyle={[
-              styles.scrollContent,
-              { paddingBottom: keyboardHeight > 0 ? keyboardHeight + 80 : 40 }
-            ]}
-            keyboardShouldPersistTaps="handled"
-            automaticallyAdjustKeyboardInsets={Platform.OS === 'ios'}
-            showsVerticalScrollIndicator={false}
+        <View style={styles.headerRight}>
+          {/* Season Selector Pill */}
+          <SeasonSelector variant="pill" iconName="calendar-outline" />
+
+          {/* Speaker Toggle */}
+          <TouchableOpacity
+            style={[styles.iconButton, styles.speakerButton]}
+            onPress={toggleSpeaker}
+            activeOpacity={0.7}
+            accessibilityLabel="Speaker toggle"
           >
-            {/* Success Notification Banner */}
-            {savedSuccess && (
-              <View style={styles.successBanner}>
-                <Ionicons name="checkmark-circle" size={22} color="#fff" />
-                <Text style={styles.successText}>✅ पर्ची सफलतापूर्वक सेव हो गई!</Text>
-              </View>
+            <Ionicons
+              name={isSpeakerEnabled ? 'volume-high' : 'volume-mute'}
+              size={20}
+              color={isSpeakerEnabled ? '#16A34A' : '#EF4444'}
+            />
+          </TouchableOpacity>
+
+          {/* Profile / Settings Button */}
+          <TouchableOpacity
+            style={[styles.iconButton, styles.profileButton]}
+            onPress={() => setShowSidebar(true)}
+            activeOpacity={0.8}
+            accessibilityLabel="Profile settings"
+          >
+            <Ionicons name="person" size={18} color="#FFFFFF" />
+          </TouchableOpacity>
+        </View>
+      </View>
+
+      <ScrollView
+        style={styles.scroll}
+        contentContainerStyle={[styles.scrollContent, { paddingBottom: insets.bottom + 100 }]}
+        showsVerticalScrollIndicator={false}
+      >
+        {/* ── 2. SYNC STATUS BANNER ── */}
+        <TouchableOpacity
+          style={styles.syncBanner}
+          onPress={() => setShowSidebar(true)}
+          activeOpacity={0.8}
+        >
+          <View style={styles.syncBannerLeft}>
+            {syncBannerText.isSyncing ? (
+              <ActivityIndicator size="small" color="#16A34A" />
+            ) : (
+              <Ionicons name="checkmark-circle" size={20} color="#16A34A" />
             )}
+            <Text style={styles.syncBannerTitle} numberOfLines={1}>
+              {syncBannerText.title}
+            </Text>
+          </View>
+          <Text style={styles.syncBannerSubtitle}>{syncBannerText.subtitle}</Text>
+        </TouchableOpacity>
 
-            {/* ── 3. RECENT FARMERS (Step 0 to 2) ── */}
-            {currentStep <= 2 && recentFarmers.length > 0 && (
-              <View style={styles.recentBox}>
-                <Text style={styles.recentTitle}>
-                  <Ionicons name="time-outline" size={13} color="#f0a500" /> हाल के किसान — टैप करके चुनें...
-                </Text>
-                <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.recentScroll}>
-                  {recentFarmers.map(rf => (
-                    <TouchableOpacity
-                      key={rf.farmer_code}
-                      style={styles.recentChip}
-                      onPress={() => applyRecentFarmer(rf)}
-                      activeOpacity={0.7}
-                    >
-                      <Text style={styles.recentChipCode}>{rf.farmer_code}</Text>
-                      <Text style={styles.recentChipName} numberOfLines={1}>{rf.name}</Text>
-                    </TouchableOpacity>
-                  ))}
-                </ScrollView>
-              </View>
-            )}
+        {/* ── 3. PRIMARY ACTION: नई पर्ची जोड़ें ── */}
+        <TouchableOpacity
+          style={styles.primaryActionButton}
+          onPress={() => handleOpenParchi()}
+          activeOpacity={0.85}
+        >
+          <Ionicons name="add-circle-outline" size={26} color="#FFFFFF" />
+          <Text style={styles.primaryActionText}>+ नई पर्ची जोड़ें</Text>
+        </TouchableOpacity>
 
-            {/* ── 4. STEP PROGRESS INDICATOR ── */}
-            <View style={styles.progressContainer}>
-              <View style={styles.progressBarWrapper}>
-                <View style={styles.progressBarTrack}>
-                  <View style={[styles.progressBarFill, { width: `${progressPercent}%` }]} />
-                </View>
-                <Text style={styles.progressStepLabel}>
-                  {isCompletionScreen ? 'चरण 7/7 पूर्ण' : `चरण ${currentStep + 1} / 7`}
-                </Text>
-              </View>
+        {/* ── 4. FARMER SEARCH SECTION ── */}
+        <View style={styles.sectionHeader}>
+          <Text style={styles.sectionTitle}>किसान खोजें</Text>
+        </View>
 
-              {/* Horizontal Steps Pills */}
-              <ScrollView
-                ref={stepScrollRef}
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                contentContainerStyle={styles.stepChipsRow}
+        <View style={styles.searchBarContainer}>
+          <Ionicons name="search" size={20} color="#6B7280" style={styles.searchIcon} />
+          <TextInput
+            style={styles.searchInput}
+            placeholder="किसान का नाम या कोड लिखें"
+            placeholderTextColor="#9CA3AF"
+            value={searchQuery}
+            onChangeText={setSearchQuery}
+            returnKeyType="search"
+            onSubmitEditing={() => {
+              if (searchQuery.trim()) {
+                router.push({ pathname: '/(tabs)/explore', params: { search: searchQuery.trim() } });
+              }
+            }}
+          />
+          {searchQuery.length > 0 && (
+            <TouchableOpacity onPress={() => setSearchQuery('')} style={styles.clearSearchBtn}>
+              <Ionicons name="close-circle" size={18} color="#9CA3AF" />
+            </TouchableOpacity>
+          )}
+          <TouchableOpacity
+            style={[styles.voiceSearchBtn, isSearchListening && styles.voiceSearchBtnActive]}
+            onPress={handleToggleVoiceSearch}
+            activeOpacity={0.7}
+          >
+            <Ionicons
+              name={isSearchListening ? 'mic-sharp' : 'mic'}
+              size={20}
+              color={isSearchListening ? '#B45309' : '#D97706'}
+            />
+          </TouchableOpacity>
+        </View>
+
+        {/* Search Results if user is searching */}
+        {searchQuery.trim().length > 0 && (
+          <View style={styles.searchResultsContainer}>
+            <View style={styles.searchHeaderRow}>
+              <Text style={styles.searchResultsTitle}>
+                परिणाम ({matchingFarmers.length})
+              </Text>
+              <TouchableOpacity
+                onPress={() => {
+                  router.push({ pathname: '/(tabs)/explore', params: { search: searchQuery.trim() } });
+                }}
               >
-                {STEPS.map((s, idx) => {
-                  const isDone = idx < currentStep;
-                  const isCurrent = idx === currentStep;
-                  return (
-                    <TouchableOpacity
-                      key={s.key}
-                      style={[
-                        styles.stepChip,
-                        isCurrent && styles.stepChipCurrent,
-                        isDone && styles.stepChipDone,
-                      ]}
-                      onPress={() => {
-                        // Allow tapping previous completed steps to edit
-                        if (isDone) {
-                          setCurrentStep(idx);
-                        }
-                      }}
-                      disabled={!isDone}
-                      activeOpacity={0.7}
-                    >
-                      {isDone ? (
-                        <Ionicons name="checkmark" size={13} color="#22c55e" style={{ marginRight: 3 }} />
-                      ) : (
-                        <Text style={[styles.stepChipNum, isCurrent && styles.stepChipNumActive]}>
-                          {idx + 1}
-                        </Text>
-                      )}
-                      <Text
-                        style={[
-                          styles.stepChipText,
-                          isCurrent && styles.stepChipTextActive,
-                          isDone && styles.stepChipTextDone,
-                        ]}
-                      >
-                        {s.labelHindi}
-                      </Text>
-                    </TouchableOpacity>
-                  );
-                })}
-              </ScrollView>
+                <Text style={styles.exploreLinkText}>ई-पर्चियों में देखें →</Text>
+              </TouchableOpacity>
             </View>
 
-            {/* ── 5. COMPLETION SCREEN (FINAL STEP 7) ── */}
-            {isCompletionScreen ? (
-              <View style={styles.completionContainer}>
-                {/* Green Success Badge */}
-                <View style={styles.completionHeader}>
-                  <View style={styles.completionCheckCircle}>
-                    <Ionicons name="checkmark-circle" size={44} color="#22c55e" />
-                  </View>
-                  <Text style={styles.completionTitle}>✓ पुष्टि की गई</Text>
-                  <Text style={styles.completionSubtitle}>
-                    कृपया सभी जानकारी जांचें और पर्ची सेव करें
-                  </Text>
+            {matchingFarmers.length === 0 ? (
+              <View style={styles.emptySearchCard}>
+                <View style={styles.emptySearchIconCircle}>
+                  <Ionicons name="search" size={24} color="#64748B" />
                 </View>
-
-                {/* 2-Column Summary Card */}
-                <View style={styles.summaryCard}>
-                  <View style={styles.summaryRow}>
-                    <Text style={styles.summaryLabel}>किसान कोड:</Text>
-                    <Text style={styles.summaryValue}>{formData.farmer_code}</Text>
-                  </View>
-                  <View style={styles.summaryDivider} />
-
-                  <View style={styles.summaryRow}>
-                    <Text style={styles.summaryLabel}>नाम:</Text>
-                    <Text style={styles.summaryValue}>{formData.name}</Text>
-                  </View>
-                  <View style={styles.summaryDivider} />
-
-                  <View style={styles.summaryRow}>
-                    <Text style={styles.summaryLabel}>पिता का नाम:</Text>
-                    <Text style={styles.summaryValue}>{formData.fatherName}</Text>
-                  </View>
-                  <View style={styles.summaryDivider} />
-
-                  <View style={styles.summaryRow}>
-                    <Text style={styles.summaryLabel}>गन्ना मालिक का नाम:</Text>
-                    <Text style={[styles.summaryValue, { color: '#22c55e' }]}>
-                      {formData.caneOwner || 'मेरा गन्ना'}
-                    </Text>
-                  </View>
-                  <View style={styles.summaryDivider} />
-
-                  <View style={styles.summaryRow}>
-                    <Text style={styles.summaryLabel}>तारीख:</Text>
-                    <Text style={[styles.summaryValue, { color: '#f0a500' }]}>{formData.date}</Text>
-                  </View>
-                  <View style={styles.summaryDivider} />
-
-                  <View style={styles.summaryRow}>
-                    <Text style={styles.summaryLabel}>मात्रा (क्विंटल):</Text>
-                    <Text style={[styles.summaryValue, { color: '#06b6d4', fontSize: 16 }]}>
-                      {parseFloat(formData.quantity || '0').toFixed(2)} क्विंटल
-                    </Text>
-                  </View>
-
-                  {!!formData.comment && (
-                    <>
-                      <View style={styles.summaryDivider} />
-                      <View style={styles.summaryRow}>
-                        <Text style={styles.summaryLabel}>टिप्पणी:</Text>
-                        <Text style={styles.summaryValue}>{formData.comment}</Text>
-                      </View>
-                    </>
-                  )}
-                </View>
-
-                {/* Final Actions */}
-                <View style={styles.completionActions}>
-                  {/* Primary Button */}
+                <Text style={styles.emptySearchTitle}>कोई किसान नहीं मिला</Text>
+                <Text style={styles.emptySearchSubtitle}>
+                  &ldquo;{searchQuery}&rdquo; नाम या कोड से कोई किसान दर्ज नहीं है।
+                </Text>
+                <View style={styles.emptySearchActionsRow}>
                   <TouchableOpacity
-                    style={[
-                      styles.primaryActionBtn,
-                      styles.savePerchiBtn,
-                      (isLoading || savedSuccess) && styles.savePerchiBtnDisabled,
-                    ]}
-                    onPress={handleSaveTicket}
-                    disabled={isLoading || savedSuccess}
-                    activeOpacity={0.85}
+                    style={styles.emptySearchAddBtn}
+                    onPress={() => {
+                      router.push({
+                        pathname: '/new-parchi' as any,
+                        params: {
+                          farmer_code: /^[A-Za-z0-9-]+$/.test(searchQuery.trim()) ? searchQuery.trim() : '',
+                          name: !/^[A-Za-z0-9-]+$/.test(searchQuery.trim()) ? searchQuery.trim() : '',
+                        },
+                      });
+                    }}
+                    activeOpacity={0.8}
                   >
-                    {isLoading ? (
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                        <ActivityIndicator color="#0f172a" size="small" />
-                        <Text style={styles.primaryActionBtnText}>सहेज रहे हैं...</Text>
-                      </View>
-                    ) : savedSuccess ? (
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                        <Ionicons name="checkmark-circle" size={20} color="#0f172a" />
-                        <Text style={styles.primaryActionBtnText}>✓ सहेज लिया गया!</Text>
-                      </View>
-                    ) : (
-                      <>
-                        <Ionicons name="checkmark-done" size={20} color="#0f172a" />
-                        <Text style={styles.primaryActionBtnText}>✓ पर्ची सेव करें</Text>
-                      </>
-                    )}
+                    <Ionicons name="person-add-outline" size={15} color="#FFFFFF" />
+                    <Text style={styles.emptySearchAddBtnText}>+ इस किसान की पर्ची बनाएं</Text>
                   </TouchableOpacity>
-
-                  {/* Secondary Button */}
                   <TouchableOpacity
-                    style={[styles.secondaryActionBtn, (isLoading || savedSuccess) && { opacity: 0.5 }]}
-                    onPress={() => setCurrentStep(0)}
-                    disabled={isLoading || savedSuccess}
+                    style={styles.emptySearchClearBtn}
+                    onPress={() => setSearchQuery('')}
                     activeOpacity={0.7}
                   >
-                    <Ionicons name="pencil" size={17} color="#f0a500" />
-                    <Text style={styles.secondaryActionBtnText}>✎ जानकारी बदलें</Text>
-                  </TouchableOpacity>
-
-                  {/* Reset Button */}
-                  <TouchableOpacity
-                    style={[styles.restartBtn, (isLoading || savedSuccess) && { opacity: 0.5 }]}
-                    onPress={resetForm}
-                    disabled={isLoading || savedSuccess}
-                    activeOpacity={0.7}
-                  >
-                    <Ionicons name="refresh-outline" size={15} color="#ef4444" />
-                    <Text style={styles.restartBtnText}>🔄 फिर से शुरू करें</Text>
+                    <Text style={styles.emptySearchClearBtnText}>खोज हटाएं</Text>
                   </TouchableOpacity>
                 </View>
               </View>
             ) : (
-              /* ── 6. ACTIVE FORM INPUT CARD (Steps 0 to 6) ── */
-              currentStepDef && (
-                <View style={styles.focusedCard}>
-                  {/* Step Header with Speaker */}
-                  <View style={styles.cardHeader}>
-                    <View style={styles.cardHeaderLeft}>
-                      <View style={styles.stepBadge}>
-                        <Text style={styles.stepBadgeText}>चरण {currentStep + 1}</Text>
-                      </View>
-                      <Text style={styles.stepTitleHindi}>{currentStepDef.labelHindi}</Text>
-                      <Text style={styles.stepSubtitleEn}>/ {currentStepDef.label}</Text>
-                    </View>
-
-                    {/* Speaker Pulse / Enable-Disable Toggle */}
-                    <TouchableOpacity
-                      style={styles.speakerTrigger}
-                      onPress={toggleSpeaker}
-                      activeOpacity={0.7}
-                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                    >
-                      <Animated.View style={[
-                        styles.speakerCircle,
-                        !isSpeakerEnabled && styles.speakerCircleDisabled,
-                        isSpeaking && { transform: [{ scale: speaker.anim }] }
-                      ]}>
-                        <Ionicons
-                          name={!isSpeakerEnabled ? 'volume-mute' : (isSpeaking ? 'volume-high' : 'volume-medium')}
-                          size={20}
-                          color={!isSpeakerEnabled ? '#ef4444' : '#f0a500'}
-                        />
-                      </Animated.View>
-                    </TouchableOpacity>
+              matchingFarmers.slice(0, 4).map(farmer => (
+                <View key={farmer.farmer_code} style={styles.farmerCard}>
+                  <View style={styles.avatarCircle}>
+                    <Text style={styles.avatarText}>{getFarmerAvatarText(farmer.name)}</Text>
                   </View>
-
-                  {/* Prompt Instructions */}
-                  <View style={styles.promptBox}>
-                    <Text style={styles.promptHindi}>{currentStepDef.promptHindi}</Text>
-                    <Text style={styles.promptEn}>{currentStepDef.promptEn}</Text>
+                  <View style={styles.farmerInfo}>
+                    <Text style={styles.farmerName}>{farmer.name}</Text>
+                    <Text style={styles.farmerCode}>कोड: {farmer.farmer_code}</Text>
                   </View>
-
-                  {/* ── STEP-SPECIFIC INPUTS ── */}
-
-                  {/* Step 3: Cane Owner Radio */}
-                  {currentStepDef.key === 'caneOwner' ? (
-                    <View style={styles.ownerSection}>
-                      <TouchableOpacity
-                        style={[styles.ownerCard, ownerType === 'self' && styles.ownerCardActiveSelf]}
-                        onPress={() => {
-                          setOwnerType('self');
-                          setInputValue('मेरा गन्ना');
-                        }}
-                        activeOpacity={0.8}
-                      >
-                        <View style={[styles.radioCircle, ownerType === 'self' && styles.radioCircleActiveSelf]}>
-                          {ownerType === 'self' && <View style={styles.radioDotSelf} />}
-                        </View>
-                        <View style={{ flex: 1 }}>
-                          <Text style={[styles.ownerOptionTitle, ownerType === 'self' && { color: '#22c55e' }]}>
-                            🌿 मेरा खुद का गन्ना है
-                          </Text>
-                          <Text style={styles.ownerOptionSub}>&quot;मेरा गन्ना&quot; दर्ज होगा</Text>
-                        </View>
-                      </TouchableOpacity>
-
-                      <TouchableOpacity
-                        style={[styles.ownerCard, ownerType === 'other' && styles.ownerCardActiveOther]}
-                        onPress={() => {
-                          setOwnerType('other');
-                          setInputValue('');
-                        }}
-                        activeOpacity={0.8}
-                      >
-                        <View style={[styles.radioCircle, ownerType === 'other' && styles.radioCircleActiveOther]}>
-                          {ownerType === 'other' && <View style={styles.radioDotOther} />}
-                        </View>
-                        <View style={{ flex: 1 }}>
-                          <Text style={[styles.ownerOptionTitle, ownerType === 'other' && { color: '#f0a500' }]}>
-                            👤 दूसरे का गन्ना है
-                          </Text>
-                          <Text style={styles.ownerOptionSub}>मालिक का नाम नीचे दर्ज करें</Text>
-                        </View>
-                      </TouchableOpacity>
-
-                      {ownerType === 'other' && (
-                        <View style={styles.inputWithMicRow}>
-                          <TextInput
-                            style={styles.mainInput}
-                            value={inputValue}
-                            onChangeText={v => setInputValue(sanitizeName(v))}
-                            onFocus={() => {
-                              setTimeout(() => mainScrollRef.current?.scrollToEnd({ animated: true }), 120);
-                            }}
-                            placeholder="मालिक का नाम लिखें या बोलें..."
-                            placeholderTextColor="#475569"
-                            maxLength={50}
-                            autoFocus
-                            returnKeyType="done"
-                            onSubmitEditing={handleNext}
-                          />
-                          <Animated.View style={{ transform: [{ scale: mic.anim }] }}>
-                            <View
-                              {...micPanResponder.panHandlers}
-                              style={[styles.micButton, isListening && styles.micButtonListening]}
-                            >
-                              <Ionicons
-                                name={isListening ? 'mic' : 'mic-outline'}
-                                size={22}
-                                color={isListening ? '#fff' : '#f0a500'}
-                              />
-                            </View>
-                          </Animated.View>
-                        </View>
-                      )}
-                    </View>
-                  ) : currentStepDef.key === 'date' ? (
-                    /* Step 4: Date Input */
-                    <View style={styles.dateSection}>
-                      <View style={styles.dateShortcutRow}>
-                        <TouchableOpacity
-                          style={[styles.dateShortcutBtn, inputValue === todayFormatted() && styles.dateShortcutBtnActive]}
-                          onPress={() => setInputValue(todayFormatted())}
-                        >
-                          <Text style={[styles.dateShortcutText, inputValue === todayFormatted() && styles.dateShortcutTextActive]}>
-                            📅 आज ({todayFormatted()})
-                          </Text>
-                        </TouchableOpacity>
-                        <TouchableOpacity
-                          style={[styles.dateShortcutBtn, inputValue === yesterdayFormatted() && styles.dateShortcutBtnActive]}
-                          onPress={() => setInputValue(yesterdayFormatted())}
-                        >
-                          <Text style={[styles.dateShortcutText, inputValue === yesterdayFormatted() && styles.dateShortcutTextActive]}>
-                            कल ({yesterdayFormatted()})
-                          </Text>
-                        </TouchableOpacity>
-                      </View>
-
-                      <View style={styles.inputWithMicRow}>
-                        <TextInput
-                          style={[styles.mainInput, { letterSpacing: 2, fontSize: 18, textAlign: 'center' }]}
-                          value={inputValue}
-                          onChangeText={handleInputChange}
-                          onFocus={() => {
-                            setTimeout(() => mainScrollRef.current?.scrollToEnd({ animated: true }), 120);
-                          }}
-                          placeholder="DD/MM/YYYY"
-                          placeholderTextColor="#475569"
-                          keyboardType="numeric"
-                          maxLength={10}
-                          returnKeyType="done"
-                          onSubmitEditing={handleNext}
-                        />
-                        <Animated.View style={{ transform: [{ scale: mic.anim }] }}>
-                          <View
-                            {...micPanResponder.panHandlers}
-                            style={[styles.micButton, isListening && styles.micButtonListening]}
-                          >
-                            <Ionicons
-                              name={isListening ? 'mic' : 'mic-outline'}
-                              size={22}
-                              color={isListening ? '#fff' : '#f0a500'}
-                            />
-                          </View>
-                        </Animated.View>
-                      </View>
-                      <Text style={styles.dateValidationHint}>
-                        {inputValue.length === 10
-                          ? isValidDate(inputValue)
-                            ? '✅ सही तारीख'
-                            : '❌ गलत तारीख'
-                          : 'अंक टाइप करें — / अपने आप जुड़ेगा'}
-                      </Text>
-                    </View>
-                  ) : currentStepDef.key === 'comment' ? (
-                    /* Step 6: Comment */
-                    <View style={styles.commentSection}>
-                      <View style={styles.inputWithMicRow}>
-                        <TextInput
-                          style={[styles.mainInput, styles.multilineInput]}
-                          value={inputValue}
-                          onChangeText={v => setInputValue(sanitizeComment(v))}
-                          onFocus={() => {
-                            setTimeout(() => mainScrollRef.current?.scrollToEnd({ animated: true }), 120);
-                          }}
-                          placeholder="कोई टिप्पणी या नोट..."
-                          placeholderTextColor="#475569"
-                          multiline
-                          numberOfLines={3}
-                          textAlignVertical="top"
-                          maxLength={200}
-                        />
-                        <Animated.View style={{ transform: [{ scale: mic.anim }] }}>
-                          <View
-                            {...micPanResponder.panHandlers}
-                            style={[styles.micButton, isListening && styles.micButtonListening]}
-                          >
-                            <Ionicons
-                              name={isListening ? 'mic' : 'mic-outline'}
-                              size={22}
-                              color={isListening ? '#fff' : '#f0a500'}
-                            />
-                          </View>
-                        </Animated.View>
-                      </View>
-                      <TouchableOpacity
-                        style={styles.skipCommentBtn}
-                        onPress={() => {
-                          setInputValue('');
-                          handleNext();
-                        }}
-                      >
-                        <Text style={styles.skipCommentText}>टिप्पणी छोड़ें (Skip)</Text>
-                      </TouchableOpacity>
-                    </View>
-                  ) : (
-                    /* General input (farmer_code, name, fatherName, quantity) */
-                    <View style={styles.inputWithMicRow}>
-                      <TextInput
-                        style={styles.mainInput}
-                        value={inputValue}
-                        onChangeText={handleInputChange}
-                        onFocus={() => {
-                          setTimeout(() => mainScrollRef.current?.scrollToEnd({ animated: true }), 120);
-                        }}
-                        placeholder={currentStepDef.placeholder}
-                        placeholderTextColor="#475569"
-                        keyboardType={currentStepDef.keyboardType}
-                        maxLength={
-                          currentStepDef.key === 'farmer_code'
-                            ? 20
-                            : currentStepDef.key === 'name' || currentStepDef.key === 'fatherName'
-                            ? 50
-                            : currentStepDef.key === 'quantity'
-                            ? 8
-                            : 200
-                        }
-                        autoCorrect={false}
-                        returnKeyType="done"
-                        onSubmitEditing={handleNext}
-                      />
-                      <Animated.View style={{ transform: [{ scale: mic.anim }] }}>
-                        <View
-                          {...micPanResponder.panHandlers}
-                          style={[styles.micButton, isListening && styles.micButtonListening]}
-                        >
-                          <Ionicons
-                            name={isListening ? 'mic' : 'mic-outline'}
-                            size={22}
-                            color={isListening ? '#fff' : '#f0a500'}
-                          />
-                        </View>
-                      </Animated.View>
-                    </View>
-                  )}
-
-                  {/* Hold-to-speak helper */}
-                  <View style={styles.micHelpRow}>
-                    <Ionicons name="information-circle-outline" size={13} color="#64748b" />
-                    <Text style={styles.micHelpText}>ⓘ माइक दबाकर रखें और बोलें</Text>
-                  </View>
-
-                  {/* Listening Active Bar */}
-                  {isListening && (
-                    <View style={styles.listeningActiveBar}>
-                      <View style={styles.listeningDot} />
-                      <Text style={styles.listeningLabel}>🎙️ सुन रहा हूँ...</Text>
-                      <TouchableOpacity onPress={stopListening}>
-                        <Text style={styles.stopListeningLink}>रोकें</Text>
-                      </TouchableOpacity>
-                    </View>
-                  )}
-
-                  {/* Recognized text preview */}
-                  {!!recognizedText && !isListening && (
-                    <View style={styles.recognizedBox}>
-                      <Text style={styles.recognizedLabel}>
-                        ✓ पहचान लिया: <Text style={{ color: '#f0a500', fontWeight: '800' }}>{recognizedText}</Text>
-                      </Text>
-                      <TouchableOpacity
-                        onPress={() => {
-                          setInputValue('');
-                          setRecognizedText('');
-                          startListening();
-                        }}
-                      >
-                        <Text style={styles.retrySpeechText}>दोबारा बोलें</Text>
-                      </TouchableOpacity>
-                    </View>
-                  )}
-
-                  {/* Error feedback */}
-                  {!!micError && (
-                    <Text style={styles.micErrorText}>⚠ {micError}</Text>
-                  )}
-
-                  {/* Action Buttons: आगे → and ← पीछे */}
-                  <View style={styles.actionButtonsRow}>
-                    {currentStep > 0 && (
-                      <TouchableOpacity
-                        style={styles.backStepBtn}
-                        onPress={handleBack}
-                        activeOpacity={0.8}
-                      >
-                        <Ionicons name="arrow-back" size={16} color="#94a3b8" />
-                        <Text style={styles.backStepBtnText}>पीछे</Text>
-                      </TouchableOpacity>
-                    )}
-
-                    <TouchableOpacity
-                      style={[styles.nextStepBtn, currentStep === 0 && { flex: 1 }]}
-                      onPress={handleNext}
-                      activeOpacity={0.85}
-                    >
-                      <Text style={styles.nextStepBtnText}>
-                        {currentStep === STEPS.length - 1 ? 'समीक्षा करें →' : 'आगे →'}
-                      </Text>
-                    </TouchableOpacity>
-                  </View>
-
-                  {/* Replay Question Button */}
                   <TouchableOpacity
-                    style={styles.repeatQuestionBtn}
-                    onPress={() => speakText(currentStepDef.speak, true)}
+                    style={styles.quickAddButton}
+                    onPress={() => handleOpenParchi(farmer)}
                     activeOpacity={0.7}
                   >
-                    <Ionicons name="volume-medium-outline" size={16} color="#f0a500" />
-                    <Text style={styles.repeatQuestionText}>🔊 प्रश्न दोहराएं</Text>
+                    <Ionicons name="add" size={22} color="#1E40AF" />
                   </TouchableOpacity>
                 </View>
-              )
+              ))
             )}
-          </ScrollView>
+          </View>
         )}
 
-        {/* ══ Farmer Found Modal ══ */}
-        <Modal visible={showFarmerModal} transparent animationType="fade">
-          <View style={styles.modalOverlay}>
-            <View style={styles.foundFarmerCard}>
-              <View style={styles.foundHeader}>
-                <View style={styles.foundIconCircle}>
-                  <Ionicons name="person" size={26} color="#f0a500" />
-                </View>
-                <Text style={styles.foundTitle}>किसान मिला!</Text>
-                <Text style={styles.foundSubtitle}>कोड: {formData.farmer_code}</Text>
+        {/* ── 5. RECENT FARMERS SECTION (shown when not searching) ── */}
+        {!searchQuery.trim() && (
+          <View style={styles.recentSection}>
+            <View style={styles.sectionHeaderRow}>
+              <Text style={styles.sectionTitle}>हाल के किसान</Text>
+              <Text style={styles.sectionSubtitle}>तुरंत पर्ची बनाएं</Text>
+            </View>
+
+            {recentFarmers.length === 0 ? (
+              <View style={styles.emptyRecentCard}>
+                <Ionicons name="people-outline" size={32} color="#9CA3AF" />
+                <Text style={styles.emptyRecentTitle}>कोई हालिया किसान नहीं</Text>
+                <Text style={styles.emptyRecentDesc}>
+                  नई पर्ची जोड़ने पर हाल के किसान यहाँ दिखाई देंगे
+                </Text>
               </View>
-
-              <View style={styles.foundDetailsBox}>
-                <View style={styles.foundDetailRow}>
-                  <Text style={styles.foundDetailKey}>नाम:</Text>
-                  <Text style={styles.foundDetailVal}>{foundPerson?.name}</Text>
+            ) : (
+              recentFarmers.map(farmer => (
+                <View key={farmer.farmer_code} style={styles.farmerCard}>
+                  <View style={styles.avatarCircle}>
+                    <Text style={styles.avatarText}>{getFarmerAvatarText(farmer.name)}</Text>
+                  </View>
+                  <View style={styles.farmerInfo}>
+                    <Text style={styles.farmerName}>{farmer.name}</Text>
+                    <Text style={styles.farmerCode}>कोड: {farmer.farmer_code}</Text>
+                  </View>
+                  <TouchableOpacity
+                    style={styles.quickAddButton}
+                    onPress={() => handleOpenParchi(farmer)}
+                    activeOpacity={0.7}
+                  >
+                    <Ionicons name="add" size={22} color="#1E40AF" />
+                  </TouchableOpacity>
                 </View>
-                <View style={styles.foundDetailRow}>
-                  <Text style={styles.foundDetailKey}>पिता का नाम:</Text>
-                  <Text style={styles.foundDetailVal}>{foundPerson?.fatherName}</Text>
-                </View>
-              </View>
+              ))
+            )}
+          </View>
+        )}
 
-              <Text style={styles.foundQuestion}>क्या यह वही किसान हैं?</Text>
+        {/* ── 6. SEASON SUMMARY SECTION ── */}
+        <View style={styles.summarySection}>
+          <View style={styles.sectionHeaderRow}>
+            <Text style={styles.sectionTitle}>सीज़न सारांश</Text>
+            <Text style={styles.seasonBadgeText}>{selectedSeason}</Text>
+          </View>
 
-              <View style={styles.foundModalActions}>
-                <TouchableOpacity
-                  style={[styles.foundModalBtn, styles.foundBtnNo]}
-                  onPress={() => {
-                    setShowFarmerModal(false);
-                    setFoundPerson(null);
-                    setCurrentStep(1);
-                    setTimeout(() => speakText(STEPS[1].speak), 350);
-                  }}
-                >
-                  <Text style={styles.foundBtnNoText}>नहीं, नया है</Text>
-                </TouchableOpacity>
-
-                <TouchableOpacity
-                  style={[styles.foundModalBtn, styles.foundBtnYes]}
-                  onPress={() => {
-                    if (!foundPerson) return;
-                    setFormData(prev => ({
-                      ...prev,
-                      name: foundPerson.name,
-                      fatherName: foundPerson.fatherName,
-                    }));
-                    setShowFarmerModal(false);
-                    setFoundPerson(null);
-                    setCurrentStep(3); // Jump straight to caneOwner
-                    setTimeout(() => speakText(`${foundPerson.name} की पुष्टि हुई। ${STEPS[3].speak}`), 350);
-                  }}
-                >
-                  <Text style={styles.foundBtnYesText}>हाँ, यही हैं ✓</Text>
-                </TouchableOpacity>
+          {/* 2x2 Stats Grid */}
+          <View style={styles.statsGrid}>
+            {/* Total Parchis */}
+            <View style={styles.statCard}>
+              <Text style={styles.statLabel}>कुल पर्चियां</Text>
+              <View style={styles.statValueRow}>
+                <Text style={styles.statBigValueGreen}>{seasonStats.totalTickets}</Text>
+                <Text style={styles.statUnitText}> पर्ची</Text>
               </View>
             </View>
-          </View>
-        </Modal>
 
-        {/* Profile / Backup Sidebar Drawer */}
-        <ProfileSidebar visible={showSidebar} onClose={() => setShowSidebar(false)} />
-      </View>
-    </KeyboardAvoidingView>
+            {/* Total Weight */}
+            <View style={styles.statCard}>
+              <Text style={styles.statLabel}>कुल तौल</Text>
+              <View style={styles.statValueRow}>
+                <Text style={styles.statBigValueGreen}>{seasonStats.totalQuantity.toFixed(2)}</Text>
+                <Text style={styles.statUnitText}> क्विंटल</Text>
+              </View>
+            </View>
+
+            {/* Received Payment */}
+            <View style={styles.statCard}>
+              <Text style={styles.statLabel}>प्राप्त भुगतान</Text>
+              <Text
+                style={styles.statBigValueGreen}
+                numberOfLines={1}
+                adjustsFontSizeToFit
+                minimumFontScale={0.75}
+              >
+                ₹{receivedPayment > 0 ? Math.round(receivedPayment).toLocaleString('en-IN') : '0'}
+              </Text>
+            </View>
+
+            {/* Pending Payment */}
+            <View style={styles.statCard}>
+              <Text style={styles.statLabel}>बाकी भुगतान</Text>
+              <Text
+                style={styles.statBigValueBrown}
+                numberOfLines={1}
+                adjustsFontSizeToFit
+                minimumFontScale={0.75}
+              >
+                ₹{pendingPayment > 0 ? Math.round(pendingPayment).toLocaleString('en-IN') : '0'}
+              </Text>
+            </View>
+          </View>
+        </View>
+
+        {/* ── 7. QUICK ACTION BUTTONS ── */}
+        <View style={styles.quickActionsRow}>
+          <TouchableOpacity
+            style={styles.secondaryActionBtn}
+            onPress={() => router.push('/(tabs)/explore')}
+            activeOpacity={0.8}
+          >
+            <Ionicons name="receipt-outline" size={18} color="#111827" />
+            <Text style={styles.secondaryActionText}>पर्ची देखें</Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={styles.secondaryActionBtn}
+            onPress={() => router.push('/(tabs)/analytics')}
+            activeOpacity={0.8}
+          >
+            <Ionicons name="bar-chart-outline" size={18} color="#111827" />
+            <Text style={styles.secondaryActionText}>रिपोर्ट देखें</Text>
+          </TouchableOpacity>
+        </View>
+
+        {/* ── 8. BOTTOM STICKY/FLOATING CTA BUTTON ── */}
+        <TouchableOpacity
+          style={styles.bottomCtaButton}
+          onPress={() => handleOpenParchi()}
+          activeOpacity={0.85}
+        >
+          <Ionicons name="add-circle-outline" size={24} color="#FFFFFF" />
+          <Text style={styles.bottomCtaText}>+ नई पर्ची दर्ज करें</Text>
+        </TouchableOpacity>
+
+        {/* ── 9. KISAN HISAAB (किसान हिसाब) SECTION ── */}
+        <KisanHisaabSection
+          seasonId={selectedSeason}
+          seasonRate={currentSeasonRate}
+          tickets={tickets}
+          profile={farmerProfile}
+          onProfileUpdated={loadDashboardData}
+        />
+      </ScrollView>
+
+      {/* ── Profile / Backup Settings Sidebar ── */}
+      <ProfileSidebar
+        visible={showSidebar}
+        onClose={() => {
+          setShowSidebar(false);
+          loadDashboardData();
+        }}
+        onDataRestored={loadDashboardData}
+      />
+    </View>
   );
 }
 
-// ─── Styles ──────────────────────────────────────────────────────────────────
 const styles = StyleSheet.create({
-  safe: {
+  container: {
     flex: 1,
-    backgroundColor: '#0d0d1a',
+    backgroundColor: '#F8FAF6',
   },
-  header: {
-    paddingHorizontal: 14,
-    paddingTop: 6,
-    paddingBottom: 6,
-  },
-  headerTop: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginBottom: 8,
-  },
-  titleGroup: {
+  toastBanner: {
+    position: 'absolute',
+    top: 50,
+    left: 20,
+    right: 20,
+    zIndex: 999,
+    backgroundColor: '#FFFFFF',
+    borderRadius: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 16,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-  },
-  appTitle: {
-    color: '#f8fafc',
-    fontSize: 18,
-    fontWeight: '900',
-    letterSpacing: 0.3,
-  },
-
-  // ── Segmented Control ──
-  segmentedControl: {
-    flexDirection: 'row',
-    backgroundColor: '#16162a',
-    borderRadius: 14,
-    padding: 4,
     borderWidth: 1,
-    borderColor: '#23233c',
+    borderColor: '#E5E7EB',
+    ...Shadows.md,
   },
-  segmentBtn: {
-    flex: 1,
+  toastText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#1F2937',
+  },
+  header: {
     flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  headerLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    flexShrink: 1,
+    marginRight: 6,
+  },
+  logoCircle: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: '#DCFCE7',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 7,
-    paddingVertical: 9,
-    borderRadius: 10,
+    flexShrink: 0,
   },
-  segmentBtnActive: {
-    backgroundColor: '#f0a500',
+  logoEmoji: {
+    fontSize: 17,
   },
-  segmentBtnText: {
-    color: '#94a3b8',
-    fontSize: 13,
-    fontWeight: '700',
-  },
-  segmentBtnTextActive: {
-    color: '#0f172a',
-    fontWeight: '900',
-  },
-
-  scrollContent: {
-    paddingHorizontal: 14,
-    paddingTop: 4,
-    paddingBottom: 40,
-  },
-
-  // Success Banner
-  successBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    backgroundColor: '#22c55e',
-    borderRadius: 12,
-    padding: 12,
-    marginBottom: 12,
-  },
-  successText: {
-    color: '#fff',
-    fontSize: 14,
+  brandTitle: {
+    fontSize: 16,
     fontWeight: '800',
-    flex: 1,
+    color: '#111827',
   },
-
-  // Recent Farmers
-  recentBox: {
-    backgroundColor: '#16162a',
-    borderRadius: 14,
-    padding: 11,
-    borderWidth: 1,
-    borderColor: 'rgba(240,165,0,0.25)',
-    marginBottom: 12,
-  },
-  recentTitle: {
-    color: '#f0a500',
+  brandSubtitle: {
     fontSize: 11,
-    fontWeight: '700',
-    marginBottom: 8,
-  },
-  recentScroll: {
-    flexDirection: 'row',
-  },
-  recentChip: {
-    backgroundColor: '#0d0d1a',
-    borderRadius: 18,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-    marginRight: 8,
-    borderWidth: 1,
-    borderColor: 'rgba(240,165,0,0.35)',
-    alignItems: 'center',
-    minWidth: 70,
-  },
-  recentChipCode: {
-    color: '#f0a500',
-    fontSize: 12,
-    fontWeight: '800',
-  },
-  recentChipName: {
-    color: '#94a3b8',
-    fontSize: 10,
-    marginTop: 2,
-    maxWidth: 75,
-  },
-
-  // ── Step Progress Indicator ──
-  progressContainer: {
-    marginBottom: 12,
-  },
-  progressBarWrapper: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginBottom: 8,
-  },
-  progressBarTrack: {
-    flex: 1,
-    height: 4,
-    backgroundColor: '#23233c',
-    borderRadius: 2,
-    marginRight: 10,
-    overflow: 'hidden',
-  },
-  progressBarFill: {
-    height: 4,
-    backgroundColor: '#f0a500',
-    borderRadius: 2,
-  },
-  progressStepLabel: {
-    color: '#94a3b8',
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  stepChipsRow: {
-    flexDirection: 'row',
-    gap: 6,
-    paddingVertical: 2,
-  },
-  stepChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#16162a',
-    borderRadius: 16,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderWidth: 1,
-    borderColor: '#23233c',
-  },
-  stepChipCurrent: {
-    backgroundColor: '#f0a500',
-    borderColor: '#f0a500',
-  },
-  stepChipDone: {
-    backgroundColor: 'rgba(34,197,94,0.12)',
-    borderColor: 'rgba(34,197,94,0.35)',
-  },
-  stepChipNum: {
-    color: '#64748b',
-    fontSize: 11,
-    fontWeight: '800',
-    marginRight: 4,
-  },
-  stepChipNumActive: {
-    color: '#0f172a',
-  },
-  stepChipText: {
-    color: '#64748b',
-    fontSize: 11,
-    fontWeight: '600',
-  },
-  stepChipTextActive: {
-    color: '#0f172a',
-    fontWeight: '800',
-  },
-  stepChipTextDone: {
-    color: '#22c55e',
-    fontWeight: '700',
-  },
-
-  // ── Focused Card (Steps 0..6) ──
-  focusedCard: {
-    backgroundColor: '#16162a',
-    borderRadius: 18,
-    padding: 16,
-    borderWidth: 1,
-    borderColor: '#23233c',
-    marginBottom: 16,
-  },
-  cardHeader: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    justifyContent: 'space-between',
-    marginBottom: 8,
-  },
-  cardHeaderLeft: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    flexWrap: 'wrap',
-    gap: 6,
-    flex: 1,
-  },
-  stepBadge: {
-    backgroundColor: 'rgba(240,165,0,0.12)',
-    borderRadius: 6,
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderWidth: 1,
-    borderColor: 'rgba(240,165,0,0.3)',
-  },
-  stepBadgeText: {
-    color: '#f0a500',
-    fontSize: 10,
-    fontWeight: '800',
-  },
-  stepTitleHindi: {
-    color: '#f8fafc',
-    fontSize: 18,
-    fontWeight: '800',
-  },
-  stepSubtitleEn: {
-    color: '#94a3b8',
-    fontSize: 13,
     fontWeight: '500',
+    color: '#6B7280',
+    marginTop: -1,
   },
-  speakerTrigger: {
-    padding: 2,
+  headerRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flexShrink: 0,
   },
-  speakerCircle: {
+  iconButton: {
     width: 36,
     height: 36,
     borderRadius: 18,
-    backgroundColor: '#0d0d1a',
-    borderWidth: 1,
-    borderColor: '#23233c',
     alignItems: 'center',
     justifyContent: 'center',
+    flexShrink: 0,
   },
-  speakerCircleDisabled: {
-    borderColor: 'rgba(239, 68, 68, 0.4)',
-    backgroundColor: 'rgba(239, 68, 68, 0.12)',
+  speakerButton: {
+    backgroundColor: '#DCFCE7',
   },
-  speakerToastBanner: {
-    position: 'absolute',
-    top: 64,
-    alignSelf: 'center',
-    zIndex: 9999,
-    backgroundColor: '#16162a',
-    borderWidth: 1,
-    borderColor: '#f0a500',
+  profileButton: {
+    backgroundColor: '#1B5E20',
+  },
+  scroll: {
+    flex: 1,
+  },
+  scrollContent: {
     paddingHorizontal: 16,
-    paddingVertical: 7,
-    borderRadius: 20,
-    elevation: 10,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.4,
-    shadowRadius: 6,
+    paddingTop: 8,
   },
-  speakerToastBannerMuted: {
-    borderColor: '#ef4444',
-  },
-  speakerToastText: {
-    color: '#f8fafc',
-    fontSize: 12,
-    fontWeight: '800',
-  },
-
-  // Prompt Box
-  promptBox: {
-    backgroundColor: '#0d0d1a',
-    borderRadius: 12,
-    padding: 12,
-    marginBottom: 14,
+  syncBanner: {
+    backgroundColor: '#F1F5F9',
+    borderRadius: 14,
     borderWidth: 1,
-    borderColor: '#23233c',
-  },
-  promptHindi: {
-    color: '#f1f5f9',
-    fontSize: 14,
-    fontWeight: '600',
-    lineHeight: 20,
-    marginBottom: 2,
-  },
-  promptEn: {
-    color: '#64748b',
-    fontSize: 11,
-  },
-
-  // Input Row with Mic
-  inputWithMicRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    marginBottom: 6,
-  },
-  mainInput: {
-    flex: 1,
-    backgroundColor: '#0d0d1a',
-    borderRadius: 12,
+    borderColor: '#E2E8F0',
+    paddingVertical: 10,
     paddingHorizontal: 14,
-    paddingVertical: 12,
-    color: '#f8fafc',
-    fontSize: 16,
-    fontWeight: '700',
-    borderWidth: 1.5,
-    borderColor: '#23233c',
-  },
-  multilineInput: {
-    height: 75,
-  },
-  micButton: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
-    backgroundColor: '#0d0d1a',
-    borderWidth: 1.5,
-    borderColor: 'rgba(240,165,0,0.5)',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  micButtonListening: {
-    backgroundColor: '#ef4444',
-    borderColor: '#ef4444',
-  },
-  micHelpRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    marginBottom: 10,
-    paddingLeft: 2,
-  },
-  micHelpText: {
-    color: '#64748b',
-    fontSize: 11,
-  },
-
-  // Listening Bar
-  listeningActiveBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    backgroundColor: 'rgba(239,68,68,0.1)',
-    borderRadius: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    marginBottom: 12,
-    borderWidth: 1,
-    borderColor: 'rgba(239,68,68,0.3)',
-  },
-  listeningDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-    backgroundColor: '#ef4444',
-  },
-  listeningLabel: {
-    color: '#ef4444',
-    fontSize: 12,
-    fontWeight: '700',
-    flex: 1,
-  },
-  stopListeningLink: {
-    color: '#ef4444',
-    fontSize: 12,
-    fontWeight: '800',
-    textDecorationLine: 'underline',
-  },
-
-  // Recognized text
-  recognizedBox: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    backgroundColor: 'rgba(240,165,0,0.08)',
-    borderRadius: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    marginBottom: 12,
-    borderWidth: 1,
-    borderColor: 'rgba(240,165,0,0.25)',
+    marginBottom: 16,
   },
-  recognizedLabel: {
-    color: '#94a3b8',
-    fontSize: 12,
-    flex: 1,
-  },
-  retrySpeechText: {
-    color: '#f0a500',
-    fontSize: 12,
-    fontWeight: '800',
-    marginLeft: 6,
-  },
-  micErrorText: {
-    color: '#ef4444',
-    fontSize: 12,
-    marginBottom: 10,
-  },
-
-  // Step 3 Owner Section
-  ownerSection: {
-    marginBottom: 8,
-  },
-  ownerCard: {
+  syncBannerLeft: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
-    backgroundColor: '#0d0d1a',
-    borderRadius: 12,
-    padding: 14,
-    marginBottom: 10,
-    borderWidth: 1.5,
-    borderColor: '#23233c',
+    gap: 8,
+    flex: 1,
+    marginRight: 8,
   },
-  ownerCardActiveSelf: {
-    borderColor: '#22c55e',
-    backgroundColor: 'rgba(34,197,94,0.08)',
+  syncBannerTitle: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#1E293B',
+    flexShrink: 1,
   },
-  ownerCardActiveOther: {
-    borderColor: '#f0a500',
-    backgroundColor: 'rgba(240,165,0,0.08)',
+  syncBannerSubtitle: {
+    fontSize: 11,
+    color: '#64748B',
+    fontWeight: '600',
   },
-  radioCircle: {
-    width: 22,
-    height: 22,
-    borderRadius: 11,
-    borderWidth: 2,
-    borderColor: '#334155',
+  primaryActionButton: {
+    backgroundColor: '#1B5E20',
+    borderRadius: 16,
+    paddingVertical: 15,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 10,
+    marginBottom: 20,
+    ...Shadows.md,
+  },
+  primaryActionText: {
+    color: '#FFFFFF',
+    fontSize: 17,
+    fontWeight: '800',
+  },
+  sectionHeader: {
+    marginBottom: 8,
+  },
+  sectionTitle: {
+    fontSize: 17,
+    fontWeight: '800',
+    color: '#111827',
+  },
+  sectionSubtitle: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#6B7280',
+  },
+  sectionHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 12,
+  },
+  searchBarContainer: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: '#E5E7EB',
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingLeft: 12,
+    paddingRight: 6,
+    paddingVertical: 5,
+    marginBottom: 18,
+    ...Shadows.sm,
+  },
+  searchIcon: {
+    marginRight: 6,
+  },
+  searchInput: {
+    flex: 1,
+    fontSize: 14,
+    color: '#111827',
+    paddingVertical: 8,
+  },
+  clearSearchBtn: {
+    padding: 6,
+    marginRight: 4,
+  },
+  voiceSearchBtn: {
+    backgroundColor: '#FFEDD5',
+    width: 38,
+    height: 38,
+    borderRadius: 10,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  radioCircleActiveSelf: {
-    borderColor: '#22c55e',
+  voiceSearchBtnActive: {
+    backgroundColor: '#FEF08A',
   },
-  radioCircleActiveOther: {
-    borderColor: '#f0a500',
+  searchResultsContainer: {
+    marginBottom: 16,
   },
-  radioDotSelf: {
-    width: 10,
-    height: 10,
-    borderRadius: 5,
-    backgroundColor: '#22c55e',
-  },
-  radioDotOther: {
-    width: 10,
-    height: 10,
-    borderRadius: 5,
-    backgroundColor: '#f0a500',
-  },
-  ownerOptionTitle: {
-    color: '#f8fafc',
-    fontSize: 15,
-    fontWeight: '700',
-  },
-  ownerOptionSub: {
-    color: '#64748b',
-    fontSize: 11,
-    marginTop: 1,
-  },
-
-  // Step 4 Date Section
-  dateSection: {
-    marginBottom: 8,
-  },
-  dateShortcutRow: {
+  searchHeaderRow: {
     flexDirection: 'row',
-    gap: 8,
+    alignItems: 'center',
+    justifyContent: 'space-between',
     marginBottom: 10,
   },
-  dateShortcutBtn: {
-    flex: 1,
-    backgroundColor: '#0d0d1a',
-    borderRadius: 18,
-    paddingVertical: 7,
-    alignItems: 'center',
+  searchResultsTitle: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#4B5563',
+  },
+  exploreLinkText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#1B5E20',
+  },
+  emptyCard: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 14,
     borderWidth: 1,
-    borderColor: '#23233c',
+    borderColor: '#E5E7EB',
+    padding: 18,
+    alignItems: 'center',
   },
-  dateShortcutBtnActive: {
-    borderColor: '#f0a500',
-    backgroundColor: 'rgba(240,165,0,0.12)',
+  emptyCardText: {
+    color: '#9CA3AF',
+    fontSize: 13,
+    fontWeight: '600',
   },
-  dateShortcutText: {
-    color: '#94a3b8',
-    fontSize: 12,
+  recentSection: {
+    marginBottom: 18,
+  },
+  emptyRecentCard: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#E5E7EB',
+    padding: 24,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  emptyRecentTitle: {
+    fontSize: 15,
     fontWeight: '700',
-  },
-  dateShortcutTextActive: {
-    color: '#f0a500',
-  },
-  dateValidationHint: {
-    color: '#64748b',
-    fontSize: 11,
-    textAlign: 'center',
-    marginTop: 4,
-    marginBottom: 8,
-  },
-
-  // Step 6 Comment Section
-  commentSection: {
-    marginBottom: 8,
-  },
-  skipCommentBtn: {
-    alignSelf: 'center',
-    paddingVertical: 4,
-    marginBottom: 6,
-  },
-  skipCommentText: {
-    color: '#f0a500',
-    fontSize: 12,
-    fontWeight: '700',
-    textDecorationLine: 'underline',
-  },
-
-  // Action Buttons (आगे / पीछे)
-  actionButtonsRow: {
-    flexDirection: 'row',
-    gap: 10,
+    color: '#374151',
     marginTop: 8,
   },
-  backStepBtn: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    backgroundColor: '#23233c',
-    borderRadius: 12,
-    paddingVertical: 14,
-  },
-  backStepBtnText: {
-    color: '#94a3b8',
-    fontSize: 15,
-    fontWeight: '700',
-  },
-  nextStepBtn: {
-    flex: 2,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: '#f0a500',
-    borderRadius: 12,
-    paddingVertical: 14,
-  },
-  nextStepBtnText: {
-    color: '#0f172a',
-    fontSize: 16,
-    fontWeight: '900',
-  },
-  repeatQuestionBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    paddingVertical: 10,
-    marginTop: 6,
-  },
-  repeatQuestionText: {
-    color: '#f0a500',
-    fontSize: 13,
-    fontWeight: '700',
-  },
-
-  // ── COMPLETION / REVIEW SCREEN (Step 7) ──
-  completionContainer: {
-    marginBottom: 20,
-  },
-  completionHeader: {
-    alignItems: 'center',
-    marginBottom: 16,
-  },
-  completionCheckCircle: {
-    marginBottom: 6,
-  },
-  completionTitle: {
-    color: '#22c55e',
-    fontSize: 22,
-    fontWeight: '900',
-    letterSpacing: 0.3,
-  },
-  completionSubtitle: {
-    color: '#94a3b8',
+  emptyRecentDesc: {
     fontSize: 12,
+    color: '#9CA3AF',
+    textAlign: 'center',
+    marginTop: 4,
+  },
+  farmerCard: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#E5E7EB',
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: 10,
+    ...Shadows.sm,
+  },
+  avatarCircle: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: '#EFF6FF',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: 12,
+  },
+  avatarText: {
+    fontSize: 16,
+    fontWeight: '800',
+    color: '#1E40AF',
+  },
+  farmerInfo: {
+    flex: 1,
+  },
+  farmerName: {
+    fontSize: 15,
+    fontWeight: '800',
+    color: '#111827',
+  },
+  farmerCode: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#6B7280',
     marginTop: 2,
   },
-
-  // Summary Card (2-column layout)
-  summaryCard: {
-    backgroundColor: '#16162a',
-    borderRadius: 16,
-    padding: 16,
-    borderWidth: 1,
-    borderColor: '#23233c',
+  quickAddButton: {
+    width: 38,
+    height: 38,
+    borderRadius: 10,
+    backgroundColor: '#EFF6FF',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  summarySection: {
     marginBottom: 16,
   },
-  summaryRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    paddingVertical: 8,
-  },
-  summaryLabel: {
-    color: '#94a3b8',
+  seasonBadgeText: {
     fontSize: 13,
-    fontWeight: '600',
-    flex: 1,
+    fontWeight: '700',
+    color: '#6B7280',
   },
-  summaryValue: {
-    color: '#f8fafc',
-    fontSize: 14,
-    fontWeight: '800',
-    textAlign: 'right',
-    flex: 1,
-  },
-  summaryDivider: {
-    height: 1,
-    backgroundColor: '#23233c',
-  },
-
-  // Final Action Buttons
-  completionActions: {
+  statsGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
     gap: 10,
   },
-  primaryActionBtn: {
+  statCard: {
+    width: '48.5%',
+    backgroundColor: '#FFFFFF',
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#E5E7EB',
+    padding: 14,
+    ...Shadows.sm,
+  },
+  statLabel: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: '#4B5563',
+    marginBottom: 8,
+  },
+  statValueRow: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+  },
+  statBigValueGreen: {
+    fontSize: 22,
+    fontWeight: '800',
+    color: '#15803D',
+  },
+  statBigValueBrown: {
+    fontSize: 22,
+    fontWeight: '800',
+    color: '#92400E',
+  },
+  statUnitText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#374151',
+  },
+  quickActionsRow: {
+    flexDirection: 'row',
+    gap: 12,
+    marginBottom: 16,
+  },
+  secondaryActionBtn: {
+    flex: 1,
+    backgroundColor: '#FFFFFF',
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: '#E5E7EB',
+    paddingVertical: 14,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
-    borderRadius: 14,
-    paddingVertical: 15,
+    ...Shadows.sm,
   },
-  savePerchiBtn: {
-    backgroundColor: '#22c55e',
-  },
-  savePerchiBtnDisabled: {
-    opacity: 0.65,
-  },
-  primaryActionBtnText: {
-    color: '#0f172a',
-    fontSize: 16,
-    fontWeight: '900',
-  },
-  secondaryActionBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    backgroundColor: 'rgba(240,165,0,0.1)',
-    borderRadius: 14,
-    paddingVertical: 13,
-    borderWidth: 1,
-    borderColor: 'rgba(240,165,0,0.3)',
-  },
-  secondaryActionBtnText: {
-    color: '#f0a500',
+  secondaryActionText: {
     fontSize: 14,
     fontWeight: '800',
+    color: '#111827',
   },
-  restartBtn: {
+  bottomCtaButton: {
+    backgroundColor: '#1B5E20',
+    borderRadius: 26,
+    paddingVertical: 14,
+    paddingHorizontal: 28,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 6,
-    paddingVertical: 10,
+    gap: 8,
+    alignSelf: 'center',
+    marginVertical: 8,
+    ...Shadows.md,
   },
-  restartBtnText: {
-    color: '#ef4444',
-    fontSize: 13,
-    fontWeight: '700',
+  bottomCtaText: {
+    color: '#FFFFFF',
+    fontSize: 16,
+    fontWeight: '800',
   },
-
-  // ── Found Farmer Modal ──
-  modalOverlay: {
-    flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.8)',
+  emptySearchCard: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 16,
+    padding: 20,
     alignItems: 'center',
-    justifyContent: 'center',
-    padding: 20,
-  },
-  foundFarmerCard: {
-    backgroundColor: '#16162a',
-    borderRadius: 20,
-    padding: 20,
-    width: '100%',
     borderWidth: 1,
-    borderColor: '#23233c',
+    borderColor: '#E2E8F0',
+    marginTop: 6,
+    ...Shadows.sm,
   },
-  foundHeader: {
-    alignItems: 'center',
-    marginBottom: 14,
-  },
-  foundIconCircle: {
+  emptySearchIconCircle: {
     width: 48,
     height: 48,
     borderRadius: 24,
-    backgroundColor: 'rgba(240,165,0,0.12)',
+    backgroundColor: '#F1F5F9',
     alignItems: 'center',
     justifyContent: 'center',
-    marginBottom: 6,
+    marginBottom: 8,
   },
-  foundTitle: {
-    color: '#f8fafc',
-    fontSize: 18,
+  emptySearchTitle: {
+    fontSize: 15,
     fontWeight: '800',
+    color: '#1E293B',
+    marginBottom: 4,
   },
-  foundSubtitle: {
-    color: '#94a3b8',
-    fontSize: 12,
-    marginTop: 2,
-  },
-  foundDetailsBox: {
-    backgroundColor: '#0d0d1a',
-    borderRadius: 12,
-    padding: 14,
-    marginBottom: 14,
-    borderWidth: 1,
-    borderColor: '#23233c',
-  },
-  foundDetailRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    paddingVertical: 4,
-  },
-  foundDetailKey: {
-    color: '#94a3b8',
+  emptySearchSubtitle: {
     fontSize: 13,
-  },
-  foundDetailVal: {
-    color: '#f8fafc',
-    fontSize: 14,
-    fontWeight: '800',
-  },
-  foundQuestion: {
-    color: '#cbd5e1',
-    fontSize: 13,
+    color: '#64748B',
     textAlign: 'center',
-    marginBottom: 16,
+    marginBottom: 14,
+    lineHeight: 18,
   },
-  foundModalActions: {
+  emptySearchActionsRow: {
     flexDirection: 'row',
-    gap: 10,
-  },
-  foundModalBtn: {
-    flex: 1,
-    borderRadius: 12,
-    paddingVertical: 12,
+    gap: 8,
     alignItems: 'center',
   },
-  foundBtnNo: {
-    backgroundColor: '#23233c',
+  emptySearchAddBtn: {
+    backgroundColor: '#15803D',
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
   },
-  foundBtnNoText: {
-    color: '#94a3b8',
-    fontSize: 14,
+  emptySearchAddBtnText: {
+    fontSize: 12,
     fontWeight: '700',
+    color: '#FFFFFF',
   },
-  foundBtnYes: {
-    backgroundColor: '#22c55e',
+  emptySearchClearBtn: {
+    backgroundColor: '#F1F5F9',
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
   },
-  foundBtnYesText: {
-    color: '#0f172a',
-    fontSize: 14,
-    fontWeight: '900',
-  },
-  profileIconBtn: {
-    position: 'relative',
-    padding: 2,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  backupDot: {
-    position: 'absolute',
-    top: 2,
-    right: 2,
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-    borderWidth: 1.5,
-    borderColor: '#0d0d1a',
-  },
-  backupDotGreen: {
-    backgroundColor: '#22c55e',
-  },
-  backupDotAmber: {
-    backgroundColor: '#f59e0b',
-  },
-  backupDotRed: {
-    backgroundColor: '#ef4444',
-  },
-  backupDotGray: {
-    backgroundColor: '#6b7280',
+  emptySearchClearBtnText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#475569',
   },
 });

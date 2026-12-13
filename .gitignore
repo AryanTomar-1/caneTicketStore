@@ -44,3 +44,9 @@ app-example
 /android
 /ios
 /assets/adi-registration.properties
+
+# design reference
+design-reference/*
+
+# scratch and temporary builds
+scratch/
