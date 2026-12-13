@@ -16,6 +16,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 import * as Haptics from 'expo-haptics';
+import NetInfo from '@react-native-community/netinfo';
 import { useBackup } from '../context/BackupContext';
 import { restoreFromDrive, getFriendlyBackupErrorMessage } from '../backup/BackupService';
 import { isOnline } from '../backup/SyncManager';
@@ -54,6 +55,12 @@ export default function BackupRestoreScreen(): React.ReactElement {
   useEffect(() => {
     checkNetwork();
     refreshSettings();
+    const unsubscribe = NetInfo.addEventListener(state => {
+      setNetworkOnline(Boolean(state.isConnected && state.isInternetReachable !== false));
+    });
+    return () => {
+      unsubscribe();
+    };
   }, [checkNetwork, refreshSettings]);
 
   // TTS Speech Guide
@@ -177,7 +184,7 @@ export default function BackupRestoreScreen(): React.ReactElement {
   };
 
   // ── Restore from Local Backup File ──────────────────────────────────────────
-  const handleRestoreLocalFile = async () => {
+  const executeLocalFileRestore = async () => {
     try {
       await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
       const res = await importBackupFromFile(restoreMode);
@@ -195,6 +202,27 @@ export default function BackupRestoreScreen(): React.ReactElement {
     } catch (e: any) {
       Alert.alert('पुनर्स्थापना त्रुटि', e?.message || 'फ़ाइल से डेटा नहीं लाया जा सका।');
     }
+  };
+
+  const handleRestoreLocalFile = () => {
+    if (restoreMode === 'replace') {
+      Alert.alert(
+        'डेटा बदलें (Replace)',
+        '⚠️ चेतावनी: फोन में मौजूद पुराना डेटा हट जाएगा और बैकअप फ़ाइल का डेटा आ जाएगा। क्या आप वाकई बदलना चाहते हैं?',
+        [
+          { text: 'रद्द करें', style: 'cancel' },
+          {
+            text: 'आगे बढ़ें',
+            style: 'destructive',
+            onPress: () => {
+              executeLocalFileRestore();
+            },
+          },
+        ]
+      );
+      return;
+    }
+    executeLocalFileRestore();
   };
 
   // ── Disconnect Google Account ───────────────────────────────────────────────
@@ -505,8 +533,8 @@ export default function BackupRestoreScreen(): React.ReactElement {
           <View style={styles.restoreWarningBox}>
             <Ionicons name="information-circle-outline" size={20} color="#C2410C" />
             <Text style={styles.restoreWarningText}>
-              डेटा वापस लाते समय विकल्प का चयन ध्यानपूर्वक करें। सुरक्षित रहने के लिए 'डेटा
-              जोड़ें' सबसे बेहतर है।
+              डेटा वापस लाते समय विकल्प का चयन ध्यानपूर्वक करें। सुरक्षित रहने के लिए &lsquo;डेटा
+              जोड़ें&rsquo; सबसे बेहतर है।
             </Text>
           </View>
 

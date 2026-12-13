@@ -11,8 +11,8 @@ import {
 } from './BackupTypes';
 import {
   getBackupSettings, saveBackupSettings, clearBackupSettings,
-  getSyncQueue, saveSyncQueue, clearSyncQueue,
-  getDeletedIds, addDeletedId,
+  getSyncQueue, saveSyncQueue, clearSyncQueue, removeSyncedSnapshotFromQueue,
+  getDeletedIds, mergeDeletedIds, saveDeletedIds,
   getTokens, clearTokens,
 } from './BackupStorage';
 import {
@@ -27,7 +27,7 @@ import {
 } from '../utils/season';
 import {
   getTicketsBySeason,
-  getMillPaymentSettings, setMillPaymentSettings,
+  getMillPaymentSettings, setMillPaymentSettings, clearMillPaymentSettings,
   getCaneRate, setCaneRate,
   exportFullDatabase,
   getFarmerProfile, saveFarmerProfile,
@@ -184,6 +184,10 @@ export const performFullBackup = async (): Promise<SyncResult> => {
   }
 
   try {
+    // Capture queue snapshot BEFORE building payload so any edits/deletes made
+    // while the upload is in flight are preserved for a follow-up sync.
+    const queueSnapshot = await getSyncQueue();
+
     const payload = await buildBackupPayload();
     const totalRecords = payload.seasons.reduce((s, x) => s + x.tickets.length, 0);
 
@@ -236,18 +240,24 @@ export const performFullBackup = async (): Promise<SyncResult> => {
       appVersion: getAppVersion(),
     });
 
-    // Clear sync queue since we just did a full backup
-    await clearSyncQueue();
+    // Remove only the exact snapshot items that were included in this upload;
+    // preserve anything added or updated while the upload was in progress.
+    const remainingQueue = await removeSyncedSnapshotFromQueue(queueSnapshot);
+    const remainingPending = remainingQueue.filter(
+      q => q.status === 'pending' || q.status === 'failed'
+    ).length;
 
     const result: SyncResult = {
       success: true,
       syncedCount: totalRecords,
       failedCount: 0,
-      pendingCount: 0,
+      pendingCount: remainingPending,
       lastSyncAt: now,
     };
 
-    console.log(`[BACKUP] Sync completed. ${totalRecords} records backed up`);
+    console.log(
+      `[BACKUP] Sync completed. ${totalRecords} records backed up (remaining queued: ${remainingPending})`
+    );
     return result;
   } catch (err: any) {
     console.warn('[BACKUP] Sync failed:', err.message);
@@ -284,17 +294,47 @@ export const restoreFromDrive = async (
   let skippedCount = 0;
   let conflictCount = 0;
   const seasonCount = payload.seasons.length;
-  const deletedIds = payload.deletedIds || [];
+
+  const localDeletedIds = await getDeletedIds();
+  const cloudDeletedIds = Array.isArray(payload.deletedIds) ? payload.deletedIds : [];
+  const mergedDeletedIds = await mergeDeletedIds([...localDeletedIds, ...cloudDeletedIds]);
+  const localDeletedSet = new Set(localDeletedIds);
+  const cloudDeletedSet = new Set(cloudDeletedIds);
+  const finalDeletedSet = new Set(mergedDeletedIds);
+  const cloudExportTime = payload.exportedAt ? new Date(payload.exportedAt).getTime() : NaN;
+  let deletedSetModified = false;
 
   const SEASON_KEY = (id: string) => `cane_tickets_${id}`;
+
+  if (mode === 'replace') {
+    const restoredSeasonIds = new Set(
+      payload.seasons.map(s => s?.seasonId).filter((id): id is string => Boolean(id))
+    );
+    const allKeys = await AsyncStorageLib.getAllKeys();
+    const staleKeys = allKeys.filter(key => {
+      if (key.startsWith('cane_tickets_')) {
+        return !restoredSeasonIds.has(key.slice('cane_tickets_'.length));
+      }
+      if (key.startsWith('cane_mill_payment_')) {
+        return !restoredSeasonIds.has(key.slice('cane_mill_payment_'.length));
+      }
+      if (key.startsWith('cane_rate_')) {
+        return !restoredSeasonIds.has(key.slice('cane_rate_'.length));
+      }
+      return false;
+    });
+    if (staleKeys.length > 0) {
+      await AsyncStorageLib.multiRemove(staleKeys);
+    }
+  }
 
   for (const seasonData of payload.seasons) {
     const { seasonId, tickets: cloudTickets } = seasonData;
     if (!seasonId || !Array.isArray(cloudTickets)) continue;
 
     if (mode === 'replace') {
-      // Filter out deleted IDs
-      const toWrite = cloudTickets.filter(t => !deletedIds.includes(t.id));
+      // Filter out merged deleted IDs
+      const toWrite = cloudTickets.filter(t => !finalDeletedSet.has(t.id));
       await AsyncStorageLib.setItem(SEASON_KEY(seasonId), JSON.stringify(toWrite));
       addedCount += toWrite.length;
     } else {
@@ -305,12 +345,35 @@ export const restoreFromDrive = async (
         localTickets = raw ? JSON.parse(raw) : [];
       } catch { localTickets = []; }
 
-      const localMap = new Map<string, Ticket>(localTickets.map(t => [t.id, t]));
-      const merged = [...localTickets];
+      // Apply local and cloud tombstones to local records safely
+      const survivingLocal: Ticket[] = [];
+      for (const local of localTickets) {
+        if (localDeletedSet.has(local.id)) {
+          continue;
+        }
+        if (cloudDeletedSet.has(local.id)) {
+          const localTime = new Date(local.updatedAt || local.createdAt).getTime();
+          if (
+            Number.isFinite(cloudExportTime) &&
+            Number.isFinite(localTime) &&
+            localTime > cloudExportTime
+          ) {
+            // Local ticket was modified more recently than the cloud backup export
+            survivingLocal.push(local);
+            finalDeletedSet.delete(local.id);
+            deletedSetModified = true;
+          }
+          continue;
+        }
+        survivingLocal.push(local);
+      }
+
+      const localMap = new Map<string, Ticket>(survivingLocal.map(t => [t.id, t]));
+      const merged = [...survivingLocal];
 
       for (const cloudTicket of cloudTickets) {
-        // Skip if this ID was locally deleted
-        if (deletedIds.includes(cloudTicket.id)) {
+        // Skip if this ID was deleted locally or in cloud tombstones
+        if (finalDeletedSet.has(cloudTicket.id)) {
           skippedCount++;
           continue;
         }
@@ -319,16 +382,21 @@ export const restoreFromDrive = async (
         if (!local) {
           // New record from cloud
           merged.push(cloudTicket);
+          localMap.set(cloudTicket.id, cloudTicket);
           addedCount++;
         } else {
           // Conflict — compare updatedAt / createdAt
           const localTime = new Date(local.updatedAt || local.createdAt).getTime();
           const cloudTime = new Date(cloudTicket.updatedAt || cloudTicket.createdAt).getTime();
 
-          if (cloudTime > localTime) {
+          if (
+            Number.isFinite(cloudTime) &&
+            (!Number.isFinite(localTime) || cloudTime > localTime)
+          ) {
             // Cloud is newer — update local
             const idx = merged.findIndex(t => t.id === cloudTicket.id);
             if (idx >= 0) merged[idx] = cloudTicket;
+            localMap.set(cloudTicket.id, cloudTicket);
             updatedCount++;
             conflictCount++;
           } else {
@@ -341,23 +409,35 @@ export const restoreFromDrive = async (
       await AsyncStorageLib.setItem(SEASON_KEY(seasonId), JSON.stringify(merged));
     }
 
-    // Restore mill payment settings (only if not locally set, or merge)
+    // Restore mill payment settings (preserve local in merge mode; set or clear in replace mode)
     const cloudMillSettings = payload.millPaymentSettings?.[seasonId];
-    if (cloudMillSettings) {
+    if (mode === 'replace') {
+      if (cloudMillSettings && cloudMillSettings.paidUntilDate) {
+        await setMillPaymentSettings(seasonId, cloudMillSettings);
+      } else {
+        await clearMillPaymentSettings(seasonId);
+      }
+    } else if (cloudMillSettings && cloudMillSettings.paidUntilDate) {
       const localMill = await getMillPaymentSettings(seasonId);
-      if (!localMill || mode === 'replace') {
+      if (!localMill) {
         await setMillPaymentSettings(seasonId, cloudMillSettings);
       }
     }
 
-    // Restore cane rates
+    // Restore cane rates (preserve local in merge mode; set or clear in replace mode)
     const cloudRate = payload.caneRates?.[seasonId];
-    if (cloudRate) {
+    if (mode === 'replace') {
+      await setCaneRate(seasonId, cloudRate || '');
+    } else if (cloudRate) {
       const localRate = await getCaneRate(seasonId);
-      if (!localRate || mode === 'replace') {
+      if (!localRate) {
         await setCaneRate(seasonId, cloudRate);
       }
     }
+  }
+
+  if (deletedSetModified) {
+    await saveDeletedIds(Array.from(finalDeletedSet));
   }
 
   // Restore Farmer Directory
@@ -368,6 +448,9 @@ export const restoreFromDrive = async (
     farmersRestored = res.restoredCount;
     conflictCount += res.conflictCount;
   } else {
+    if (mode === 'replace') {
+      await AsyncStorageLib.removeItem('@cane_farmers_master');
+    }
     // Old backup without farmers: trigger historical migration automatically
     await migrateHistoricalFarmerRecords({ force: true });
     migratedAfterRestore = true;
@@ -377,7 +460,7 @@ export const restoreFromDrive = async (
   if (payload.profile) {
     const currentProf = await getFarmerProfile();
     if (!currentProf.name || mode === 'replace') {
-      await saveFarmerProfile(payload.profile);
+      await saveFarmerProfile(payload.profile, { replace: mode === 'replace' });
     }
   }
 
@@ -449,10 +532,27 @@ export const enableBackup = async (params: {
   driveFolderId: string;
   driveDataFolderId: string;
 }): Promise<void> => {
+  const existing = await getBackupSettings();
+  const storedTokens =
+    !params.googleEmail?.trim() || !params.googleAccountId ? await getTokens() : null;
+
+  const preservedEmail =
+    params.googleEmail?.trim() ||
+    storedTokens?.email?.trim() ||
+    existing.googleEmail?.trim() ||
+    '';
+  const preservedAccountId =
+    params.googleAccountId || storedTokens?.sub || existing.googleAccountId;
+
   await saveBackupSettings({
     enabled: true,
     setupCompleted: true,
-    ...params,
+    driveFileId: params.driveFileId,
+    driveMetadataFileId: params.driveMetadataFileId,
+    driveFolderId: params.driveFolderId,
+    driveDataFolderId: params.driveDataFolderId,
+    googleEmail: preservedEmail || undefined,
+    googleAccountId: preservedAccountId,
   });
   console.log('[BACKUP] Backup enabled');
 };

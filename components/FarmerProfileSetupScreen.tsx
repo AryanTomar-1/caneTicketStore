@@ -2,7 +2,7 @@
 // First-time onboarding step 1: Farmer Profile (Name, Father's Name, Farmer Code)
 // Follows Smart Kissan green UI design system with full mic voice input support.
 
-import React, { useState } from 'react';
+import React, { useState, useEffect, useId } from 'react';
 import {
   View,
   Text,
@@ -19,8 +19,16 @@ import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import { ExpoSpeechRecognitionModule, useSpeechRecognitionEvent } from 'expo-speech-recognition';
-import { VoiceMicButton, isVoiceMicButtonActive } from './VoiceMicButton';
+import {
+  VoiceMicButton,
+  getVoiceLanguage,
+  claimVoiceSession,
+  isVoiceSessionOwner,
+  releaseVoiceSession,
+  stopVoiceSession,
+} from './VoiceMicButton';
 import { saveFarmerProfile } from '../utils/storage';
+import { ensureAppOwnerFarmerId } from '../utils/farmerStorage';
 import { sanitizeName, sanitizeFarmerCode } from '../utils/inputSanitizers';
 import { Colors, Shadows, Radii, Typography } from '../constants/theme';
 
@@ -36,16 +44,32 @@ export default function FarmerProfileSetupScreen({ onComplete, onSkip }: Props):
   const [farmerCode, setFarmerCode] = useState('');
 
   // Voice Recognition
+  const voiceSessionId = useId();
   const [isListening, setIsListening] = useState(false);
   const [activeVoiceField, setActiveVoiceField] = useState<'name' | 'fatherName' | null>(null);
 
-  useSpeechRecognitionEvent('start', () => setIsListening(true));
+  useEffect(() => {
+    return () => {
+      if (isVoiceSessionOwner(voiceSessionId)) {
+        stopVoiceSession(voiceSessionId);
+      } else {
+        releaseVoiceSession(voiceSessionId);
+      }
+    };
+  }, [voiceSessionId]);
+
+  useSpeechRecognitionEvent('start', () => {
+    if (!isVoiceSessionOwner(voiceSessionId)) return;
+    setIsListening(true);
+  });
   useSpeechRecognitionEvent('end', () => {
+    if (!isVoiceSessionOwner(voiceSessionId)) return;
+    releaseVoiceSession(voiceSessionId);
     setIsListening(false);
     setActiveVoiceField(null);
   });
   useSpeechRecognitionEvent('result', event => {
-    if (isVoiceMicButtonActive()) return;
+    if (!isVoiceSessionOwner(voiceSessionId)) return;
     const text = event.results[0]?.transcript ?? '';
     if (!text) return;
     const clean = text.trim();
@@ -56,14 +80,16 @@ export default function FarmerProfileSetupScreen({ onComplete, onSkip }: Props):
     }
   });
   useSpeechRecognitionEvent('error', () => {
+    if (!isVoiceSessionOwner(voiceSessionId)) return;
+    releaseVoiceSession(voiceSessionId);
     setIsListening(false);
     setActiveVoiceField(null);
   });
 
   const handleToggleVoice = async (field: 'name' | 'fatherName') => {
     try {
-      if (isListening && activeVoiceField === field) {
-        ExpoSpeechRecognitionModule.stop();
+      if (isVoiceSessionOwner(voiceSessionId) && isListening && activeVoiceField === field) {
+        stopVoiceSession(voiceSessionId);
         setIsListening(false);
         setActiveVoiceField(null);
         return;
@@ -76,12 +102,17 @@ export default function FarmerProfileSetupScreen({ onComplete, onSkip }: Props):
         );
         return;
       }
+      claimVoiceSession(voiceSessionId, () => {
+        setIsListening(false);
+        setActiveVoiceField(null);
+      });
       setActiveVoiceField(field);
       setIsListening(true);
       await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-      ExpoSpeechRecognitionModule.start({ lang: 'hi-IN', interimResults: true });
+      ExpoSpeechRecognitionModule.start({ lang: getVoiceLanguage(), interimResults: true });
     } catch (e) {
       console.warn('Voice recognition error:', e);
+      releaseVoiceSession(voiceSessionId);
       setIsListening(false);
       setActiveVoiceField(null);
     }
@@ -94,11 +125,13 @@ export default function FarmerProfileSetupScreen({ onComplete, onSkip }: Props):
     }
 
     try {
-      await saveFarmerProfile({
+      const nextProfile = {
         name: name.trim(),
         fatherName: fatherName.trim(),
         farmer_code: farmerCode.trim(),
-      });
+      };
+      await saveFarmerProfile(nextProfile);
+      await ensureAppOwnerFarmerId(nextProfile);
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       onComplete();
     } catch (e) {
@@ -110,11 +143,15 @@ export default function FarmerProfileSetupScreen({ onComplete, onSkip }: Props):
   const handleSkip = async () => {
     try {
       if (name.trim() || fatherName.trim() || farmerCode.trim()) {
-        await saveFarmerProfile({
+        const nextProfile = {
           name: name.trim(),
           fatherName: fatherName.trim(),
           farmer_code: farmerCode.trim(),
-        });
+        };
+        await saveFarmerProfile(nextProfile);
+        if (nextProfile.name) {
+          await ensureAppOwnerFarmerId(nextProfile);
+        }
       }
     } catch {
       // ignore

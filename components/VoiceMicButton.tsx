@@ -11,6 +11,8 @@ import {
   StyleProp,
   ViewStyle,
 } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { useIsFocused } from '@react-navigation/native';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import {
@@ -18,6 +20,58 @@ import {
   useSpeechRecognitionEvent,
 } from 'expo-speech-recognition';
 import { formatDateInput, todayFormatted, yesterdayFormatted } from '../utils/dateHelpers';
+import { normalizeDigits } from '../utils/inputSanitizers';
+
+// ─── Module-Level Voice Language Preference (hi-IN | en-IN) ────────────────────
+
+export type VoiceLanguage = 'hi-IN' | 'en-IN';
+
+const VOICE_LANG_STORAGE_KEY = '@cane_voice_lang';
+let _voiceLanguage: VoiceLanguage = 'hi-IN';
+let _voiceLanguageLoaded = false;
+const _voiceLangListeners = new Set<(lang: VoiceLanguage) => void>();
+
+export const getVoiceLanguage = (): VoiceLanguage => _voiceLanguage;
+
+export const loadVoiceLanguage = async (): Promise<VoiceLanguage> => {
+  if (_voiceLanguageLoaded) return _voiceLanguage;
+  _voiceLanguageLoaded = true;
+  try {
+    const saved = await AsyncStorage.getItem(VOICE_LANG_STORAGE_KEY);
+    if (saved === 'hi-IN' || saved === 'en-IN') {
+      _voiceLanguage = saved;
+      _voiceLangListeners.forEach(cb => cb(_voiceLanguage));
+    }
+  } catch {
+    // ignore
+  }
+  return _voiceLanguage;
+};
+
+export const setVoiceLanguage = async (lang: VoiceLanguage): Promise<void> => {
+  _voiceLanguage = lang;
+  _voiceLanguageLoaded = true;
+  _voiceLangListeners.forEach(cb => cb(lang));
+  try {
+    await AsyncStorage.setItem(VOICE_LANG_STORAGE_KEY, lang);
+  } catch {
+    // ignore
+  }
+};
+
+export const useVoiceLanguage = (): [VoiceLanguage, (lang: VoiceLanguage) => Promise<void>] => {
+  const [lang, setLang] = useState<VoiceLanguage>(_voiceLanguage);
+
+  useEffect(() => {
+    _voiceLangListeners.add(setLang);
+    void loadVoiceLanguage();
+    return () => {
+      _voiceLangListeners.delete(setLang);
+    };
+  }, []);
+
+  return [lang, setVoiceLanguage];
+};
 
 // ─── Module-Level Active Mic Coordination ─────────────────────────────────────
 
@@ -25,10 +79,61 @@ let activeMicId: string | null = null;
 const activeStopListeners = new Map<string, () => void>();
 
 /**
- * Returns true whenever any `<VoiceMicButton />` instance is actively listening.
- * Screen-level STT hooks check this so they don't also handle modal/field events.
+ * Returns true whenever any `<VoiceMicButton />` instance or coordinated voice
+ * session is actively listening.
  */
 export const isVoiceMicButtonActive = (): boolean => activeMicId !== null;
+
+/**
+ * Returns true when `ownerId` owns the currently active speech session.
+ */
+export const isVoiceSessionOwner = (ownerId: string): boolean => activeMicId === ownerId;
+
+/**
+ * Claims exclusive ownership of the global speech recognition session.
+ * Any previous active owner is notified and stopped before claiming.
+ */
+export const claimVoiceSession = (ownerId: string, onForceStop?: () => void): void => {
+  if (activeMicId && activeMicId !== ownerId) {
+    const prevReset = activeStopListeners.get(activeMicId);
+    prevReset?.();
+    activeMicId = null;
+    try {
+      ExpoSpeechRecognitionModule.stop();
+    } catch {
+      // ignore
+    }
+  }
+  if (onForceStop) {
+    activeStopListeners.set(ownerId, onForceStop);
+  }
+  activeMicId = ownerId;
+};
+
+/**
+ * Releases ownership if `ownerId` is the current owner.
+ */
+export const releaseVoiceSession = (ownerId: string): void => {
+  activeStopListeners.delete(ownerId);
+  if (activeMicId === ownerId) {
+    activeMicId = null;
+  }
+};
+
+/**
+ * Stops speech recognition and releases ownership if `ownerId` is active.
+ */
+export const stopVoiceSession = (ownerId: string): void => {
+  if (activeMicId === ownerId) {
+    activeMicId = null;
+    try {
+      ExpoSpeechRecognitionModule.stop();
+    } catch {
+      // ignore
+    }
+  }
+  activeStopListeners.delete(ownerId);
+};
 
 /**
  * Helper to parse spoken date phrases ("आज", "कल", or digits like "07 12 2026").
@@ -41,7 +146,7 @@ export const parseVoiceDate = (transcript: string): string | null => {
   if (lower.includes('कल') || lower.includes('yesterday')) {
     return yesterdayFormatted();
   }
-  const digits = transcript.replace(/[^\d]/g, '');
+  const digits = normalizeDigits(transcript).replace(/[^\d]/g, '');
   if (!digits) return null;
   return formatDateInput(digits.slice(0, 8));
 };
@@ -50,9 +155,10 @@ export const parseVoiceDate = (transcript: string): string | null => {
  * Helper to parse spoken numbers (quantity, rate, farmer code digits, mobile).
  */
 export const parseVoiceNumber = (transcript: string): string => {
-  const match = (transcript || '').match(/(\d+(?:\.\d+)?)/);
+  const normalized = normalizeDigits(transcript || '');
+  const match = normalized.match(/(\d+(?:\.\d+)?)/);
   if (match && match[1]) return match[1];
-  return (transcript || '').replace(/[^\d.]/g, '');
+  return normalized.replace(/[^\d.]/g, '');
 };
 
 // ─── Component ────────────────────────────────────────────────────────────────
@@ -79,31 +185,31 @@ export const VoiceMicButton = ({
   accessibilityLabel = 'बोलकर लिखें',
 }: VoiceMicButtonProps) => {
   const instanceId = useId();
+  const isFocused = useIsFocused();
   const [isListening, setIsListening] = useState(false);
 
   useEffect(() => {
     activeStopListeners.set(instanceId, () => setIsListening(false));
     return () => {
-      activeStopListeners.delete(instanceId);
-      if (activeMicId === instanceId) {
-        activeMicId = null;
-        try {
-          ExpoSpeechRecognitionModule.stop();
-        } catch {
-          // ignore
-        }
-      }
+      stopVoiceSession(instanceId);
     };
   }, [instanceId]);
 
+  useEffect(() => {
+    if (!isFocused && isVoiceSessionOwner(instanceId)) {
+      stopVoiceSession(instanceId);
+      setIsListening(false);
+    }
+  }, [isFocused, instanceId]);
+
   useSpeechRecognitionEvent('start', () => {
-    if (activeMicId === instanceId) {
+    if (isFocused && isVoiceSessionOwner(instanceId)) {
       setIsListening(true);
     }
   });
 
   useSpeechRecognitionEvent('result', event => {
-    if (activeMicId !== instanceId) return;
+    if (!isFocused || !isVoiceSessionOwner(instanceId)) return;
     const text = event.results[0]?.transcript ?? '';
     if (text) {
       onResult(text);
@@ -111,38 +217,25 @@ export const VoiceMicButton = ({
   });
 
   useSpeechRecognitionEvent('end', () => {
-    if (activeMicId === instanceId) {
-      activeMicId = null;
+    if (isVoiceSessionOwner(instanceId)) {
+      releaseVoiceSession(instanceId);
       setIsListening(false);
     }
   });
 
   useSpeechRecognitionEvent('error', () => {
-    if (activeMicId === instanceId) {
-      activeMicId = null;
+    if (isVoiceSessionOwner(instanceId)) {
+      releaseVoiceSession(instanceId);
       setIsListening(false);
     }
   });
 
   const handlePress = async () => {
     try {
-      if (activeMicId === instanceId && isListening) {
-        ExpoSpeechRecognitionModule.stop();
-        activeMicId = null;
+      if (isVoiceSessionOwner(instanceId) && isListening) {
+        stopVoiceSession(instanceId);
         setIsListening(false);
         return;
-      }
-
-      // Stop any other active mic button cleanly
-      if (activeMicId && activeMicId !== instanceId) {
-        const prevReset = activeStopListeners.get(activeMicId);
-        prevReset?.();
-        activeMicId = null;
-        try {
-          ExpoSpeechRecognitionModule.stop();
-        } catch {
-          // ignore
-        }
       }
 
       const { granted } = await ExpoSpeechRecognitionModule.requestPermissionsAsync();
@@ -154,15 +247,13 @@ export const VoiceMicButton = ({
         return;
       }
 
-      activeMicId = instanceId;
+      claimVoiceSession(instanceId, () => setIsListening(false));
       setIsListening(true);
       await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-      ExpoSpeechRecognitionModule.start({ lang: 'hi-IN', interimResults });
+      ExpoSpeechRecognitionModule.start({ lang: getVoiceLanguage(), interimResults });
     } catch (e) {
       console.warn('VoiceMicButton error:', e);
-      if (activeMicId === instanceId) {
-        activeMicId = null;
-      }
+      releaseVoiceSession(instanceId);
       setIsListening(false);
     }
   };
@@ -216,6 +307,31 @@ export const VoiceMicButton = ({
   );
 };
 
+/**
+ * Compact HI / EN language pill for switching voice recognition between Hindi and English.
+ */
+export const VoiceLanguageToggle = ({ style }: { style?: StyleProp<ViewStyle> }) => {
+  const [lang, updateLang] = useVoiceLanguage();
+  const isHindi = lang === 'hi-IN';
+
+  return (
+    <TouchableOpacity
+      style={[styles.langToggleBtn, !isHindi && styles.langToggleBtnEn, style]}
+      onPress={async () => {
+        await Haptics.selectionAsync();
+        await updateLang(isHindi ? 'en-IN' : 'hi-IN');
+      }}
+      activeOpacity={0.75}
+      accessibilityRole="button"
+      accessibilityLabel={isHindi ? 'Voice language Hindi, tap to switch to English' : 'Voice language English, tap to switch to Hindi'}
+    >
+      <Text style={[styles.langToggleText, !isHindi && styles.langToggleTextEn]}>
+        {isHindi ? 'HI' : 'EN'}
+      </Text>
+    </TouchableOpacity>
+  );
+};
+
 const styles = StyleSheet.create({
   inlineBtn: {
     width: 32,
@@ -259,6 +375,28 @@ const styles = StyleSheet.create({
   },
   activeText: {
     color: '#FFFFFF',
+  },
+  langToggleBtn: {
+    paddingHorizontal: 7,
+    paddingVertical: 4,
+    borderRadius: 10,
+    backgroundColor: '#FEF3C7',
+    borderWidth: 1,
+    borderColor: '#FDE68A',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  langToggleBtnEn: {
+    backgroundColor: '#DBEAFE',
+    borderColor: '#BFDBFE',
+  },
+  langToggleText: {
+    fontSize: 10.5,
+    fontWeight: '800',
+    color: '#92400E',
+  },
+  langToggleTextEn: {
+    color: '#1E40AF',
   },
 });
 

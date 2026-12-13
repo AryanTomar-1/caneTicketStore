@@ -27,6 +27,7 @@ import {
 } from '../utils/storage';
 import { compareDDMMYYYY } from '../utils/dateHelpers';
 import { Ticket, MillPaymentSettings } from '../types';
+import { getAllSeasons } from '../utils/season';
 import ProfileSidebar from '../components/ProfileSidebar';
 import { useSeason } from '../context/SeasonContext';
 import { useBackup } from '../context/BackupContext';
@@ -41,6 +42,7 @@ export default function ParchiDetailScreen(): React.ReactElement {
   const { enqueueDelete, settings: backupSettings } = useBackup();
 
   const [ticket, setTicket] = useState<Ticket | null>(null);
+  const [resolvedSeason, setResolvedSeason] = useState<string>(season);
   const [loading, setLoading] = useState<boolean>(true);
   const [millSettings, setMillSettings] = useState<MillPaymentSettings | null>(null);
   const [pricePerQty, setPricePerQty] = useState<string>('');
@@ -52,20 +54,38 @@ export default function ParchiDetailScreen(): React.ReactElement {
     if (!id) return;
     try {
       setLoading(true);
-      const tickets = await getTicketsBySeason(season);
-      const found = tickets.find(t => t.id === id);
+      let targetSeason = season;
+      const tickets = await getTicketsBySeason(targetSeason);
+      let found = tickets.find(t => t.id === id);
+
+      if (!found && !paramSeasonId) {
+        for (const s of getAllSeasons()) {
+          if (s.id === targetSeason) continue;
+          const seasonTickets = await getTicketsBySeason(s.id);
+          const candidate = seasonTickets.find(t => t.id === id);
+          if (candidate) {
+            found = candidate;
+            targetSeason = candidate.seasonId || s.id;
+            break;
+          }
+        }
+      } else if (found?.seasonId) {
+        targetSeason = found.seasonId;
+      }
+
+      setResolvedSeason(targetSeason);
       setTicket(found || null);
 
-      const ms = await getMillPaymentSettings(season);
+      const ms = await getMillPaymentSettings(targetSeason);
       setMillSettings(ms);
-      const r = await getCaneRate(season);
+      const r = await getCaneRate(targetSeason);
       setPricePerQty(r);
     } catch (e) {
       console.warn('Failed to load parchi detail:', e);
     } finally {
       setLoading(false);
     }
-  }, [id, season]);
+  }, [id, paramSeasonId, season]);
 
   useEffect(() => {
     loadTicket();
@@ -143,8 +163,9 @@ export default function ParchiDetailScreen(): React.ReactElement {
     if (!ticket || isDeleting) return;
     setIsDeleting(true);
     try {
-      await deleteTicket(ticket.id);
-      enqueueDelete(ticket.id, season || '').catch(() => {});
+      const targetSeason = ticket.seasonId || resolvedSeason || season;
+      await deleteTicket(ticket.id, targetSeason);
+      enqueueDelete(ticket.id, targetSeason || '').catch(() => {});
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
       setShowDeleteModal(false);
       router.back();
@@ -257,10 +278,6 @@ export default function ParchiDetailScreen(): React.ReactElement {
                 कांटा रसीद #{ticket.farmer_code || ticket.id.slice(-4)}
               </Text>
             </View>
-            <Text style={styles.receiptMetaDot}>•</Text>
-            <Text style={styles.receiptSubtext}>
-              वाहन वजन: {(parseFloat(String(ticket.quantity)) * 0.3).toFixed(2)} Q (शुद्ध वजन)
-            </Text>
           </View>
         </View>
 
@@ -450,7 +467,7 @@ export default function ParchiDetailScreen(): React.ReactElement {
             onPress={() =>
               router.push({
                 pathname: '/edit-parchi' as any,
-                params: { id: ticket.id, seasonId: ticket.seasonId || season },
+                params: { id: ticket.id, seasonId: ticket.seasonId || resolvedSeason || season },
               })
             }
             activeOpacity={0.8}

@@ -14,6 +14,8 @@ import {
   TextInput,
   TouchableOpacity,
   ScrollView,
+  FlatList,
+  ListRenderItem,
   ActivityIndicator,
   Alert,
   KeyboardAvoidingView,
@@ -34,6 +36,7 @@ import {
   validateCodeOrMobileRequirement,
   filterSimilarFarmers,
   formatMobileDisplay,
+  resolveOptionalFieldUpdate,
   DuplicateMobileError,
 } from '../utils/farmerStorage';
 import {
@@ -90,6 +93,72 @@ export const FarmerSelectionModal = ({
   onAddNew,
   onClose,
 }: FarmerSelectionModalProps) => {
+  const keyExtractor = useCallback((item: Farmer) => item.id, []);
+
+  const renderSelectionFarmer: ListRenderItem<Farmer> = useCallback(
+    ({ item: f }) => (
+      <TouchableOpacity
+        style={styles.farmerCard}
+        onPress={async () => {
+          await Haptics.selectionAsync();
+          onSelect(f);
+        }}
+        activeOpacity={0.75}
+      >
+        <View style={styles.farmerCardTop}>
+          <View style={styles.avatarCircle}>
+            <Text style={styles.avatarText}>{f.name.slice(0, 2)}</Text>
+          </View>
+          <View style={{ flex: 1, marginLeft: 10 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+              <Text style={styles.farmerCardName}>{f.name}</Text>
+              <IdentityStatusBadge status={f.identityStatus} />
+            </View>
+            {Boolean(f.fatherName) && (
+              <Text style={styles.farmerCardDetail}>
+                पिता: <Text style={{ color: '#1F2937', fontWeight: '500' }}>{f.fatherName}</Text>
+              </Text>
+            )}
+          </View>
+        </View>
+
+        {/* Additional Details */}
+        <View style={styles.farmerCardBottom}>
+          <View style={styles.detailRow}>
+            <Ionicons name="call-outline" size={13} color="#6B7280" />
+            <Text style={styles.detailText}>
+              {f.mobileNumber ? formatMobileDisplay(f.mobileNumber) : 'मोबाइल: दर्ज नहीं'}
+            </Text>
+          </View>
+
+          <View style={styles.detailRow}>
+            <Ionicons name="location-outline" size={13} color="#6B7280" />
+            <Text style={styles.detailText}>
+              {f.village ? f.village : 'गाँव: दर्ज नहीं'}
+            </Text>
+          </View>
+
+          <View style={styles.detailRow}>
+            <Ionicons name="pricetag-outline" size={13} color="#15803D" />
+            <Text style={[styles.detailText, { color: '#15803D', fontWeight: '600' }]}>
+              {f.farmerCode
+                ? `कोड: ${f.farmerCode}`
+                : searchedCode
+                ? 'कोड: दर्ज नहीं (मिलता-जुलता नाम)'
+                : 'कोड: दर्ज नहीं'}
+            </Text>
+          </View>
+        </View>
+
+        <View style={styles.selectActionRow}>
+          <Text style={styles.selectActionText}>यह किसान चुनें</Text>
+          <Ionicons name="chevron-forward" size={16} color="#15803D" />
+        </View>
+      </TouchableOpacity>
+    ),
+    [onSelect, searchedCode]
+  );
+
   if (!visible) return null;
 
   return (
@@ -111,70 +180,19 @@ export const FarmerSelectionModal = ({
             </TouchableOpacity>
           </View>
 
-          {/* List of matching farmers */}
-          <ScrollView style={styles.farmersList} showsVerticalScrollIndicator={false}>
-            {farmers.map(f => (
-              <TouchableOpacity
-                key={f.id}
-                style={styles.farmerCard}
-                onPress={async () => {
-                  await Haptics.selectionAsync();
-                  onSelect(f);
-                }}
-                activeOpacity={0.75}
-              >
-                <View style={styles.farmerCardTop}>
-                  <View style={styles.avatarCircle}>
-                    <Text style={styles.avatarText}>{f.name.slice(0, 2)}</Text>
-                  </View>
-                  <View style={{ flex: 1, marginLeft: 10 }}>
-                    <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-                      <Text style={styles.farmerCardName}>{f.name}</Text>
-                      <IdentityStatusBadge status={f.identityStatus} />
-                    </View>
-                    {Boolean(f.fatherName) && (
-                      <Text style={styles.farmerCardDetail}>
-                        पिता: <Text style={{ color: '#1F2937', fontWeight: '500' }}>{f.fatherName}</Text>
-                      </Text>
-                    )}
-                  </View>
-                </View>
-
-                {/* Additional Details */}
-                <View style={styles.farmerCardBottom}>
-                  <View style={styles.detailRow}>
-                    <Ionicons name="call-outline" size={13} color="#6B7280" />
-                    <Text style={styles.detailText}>
-                      {f.mobileNumber ? formatMobileDisplay(f.mobileNumber) : 'मोबाइल: दर्ज नहीं'}
-                    </Text>
-                  </View>
-
-                  <View style={styles.detailRow}>
-                    <Ionicons name="location-outline" size={13} color="#6B7280" />
-                    <Text style={styles.detailText}>
-                      {f.village ? f.village : 'गाँव: दर्ज नहीं'}
-                    </Text>
-                  </View>
-
-                  <View style={styles.detailRow}>
-                    <Ionicons name="pricetag-outline" size={13} color="#15803D" />
-                    <Text style={[styles.detailText, { color: '#15803D', fontWeight: '600' }]}>
-                      {f.farmerCode
-                        ? `कोड: ${f.farmerCode}`
-                        : searchedCode
-                        ? 'कोड: दर्ज नहीं (मिलता-जुलता नाम)'
-                        : 'कोड: दर्ज नहीं'}
-                    </Text>
-                  </View>
-                </View>
-
-                <View style={styles.selectActionRow}>
-                  <Text style={styles.selectActionText}>यह किसान चुनें</Text>
-                  <Ionicons name="chevron-forward" size={16} color="#15803D" />
-                </View>
-              </TouchableOpacity>
-            ))}
-          </ScrollView>
+          {/* List of matching farmers (virtualized) */}
+          <FlatList
+            data={farmers}
+            keyExtractor={keyExtractor}
+            renderItem={renderSelectionFarmer}
+            style={styles.farmersList}
+            showsVerticalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
+            initialNumToRender={10}
+            maxToRenderPerBatch={10}
+            windowSize={5}
+            removeClippedSubviews={Platform.OS === 'android'}
+          />
 
           {/* Footer: Add new farmer option */}
           <View style={styles.modalFooter}>
@@ -234,8 +252,8 @@ export const FarmerMismatchModal = ({
 
           <Text style={styles.mismatchDesc}>
             किसान कोड <Text style={{ fontWeight: '700', color: '#15803D' }}>#{enteredCode}</Text> पहले से किसान{' '}
-            <Text style={{ fontWeight: '700', color: '#1F2937' }}>"{existingFarmer.name}"</Text> के नाम दर्ज है,
-            परंतु आपने <Text style={{ fontWeight: '700', color: '#1F2937' }}>"{enteredName}"</Text> लिखा है।
+            <Text style={{ fontWeight: '700', color: '#1F2937' }}>&ldquo;{existingFarmer.name}&rdquo;</Text> के नाम दर्ज है,
+            परंतु आपने <Text style={{ fontWeight: '700', color: '#1F2937' }}>&ldquo;{enteredName}&rdquo;</Text> लिखा है।
           </Text>
 
           <Text style={styles.mismatchChoiceTitle}>कृपया सही विकल्प चुनें:</Text>
@@ -252,7 +270,7 @@ export const FarmerMismatchModal = ({
             <View style={{ flex: 1 }}>
               <Text style={styles.optionBtnTitle}>मौजूदा किसान चुनें और पर्ची सुधारें</Text>
               <Text style={styles.optionBtnSubtitle}>
-                पर्ची में किसान का नाम बदलकर "{existingFarmer.name}" करें।
+                पर्ची में किसान का नाम बदलकर &ldquo;{existingFarmer.name}&rdquo; करें।
               </Text>
             </View>
           </TouchableOpacity>
@@ -286,7 +304,7 @@ export const FarmerMismatchModal = ({
             <View style={{ flex: 1 }}>
               <Text style={styles.optionBtnTitle}>इसी कोड (#{enteredCode}) पर नया किसान जोड़ें</Text>
               <Text style={styles.optionBtnSubtitle}>
-                एक कोड साझा करने वाले दूसरे किसान "{enteredName}" को पंजीकृत करें।
+                एक कोड साझा करने वाले दूसरे किसान &ldquo;{enteredName}&rdquo; को पंजीकृत करें।
               </Text>
             </View>
           </TouchableOpacity>
@@ -433,9 +451,15 @@ export const FarmerRegistrationModal = ({
           {
             name: cleanName,
             fatherName: cleanFather,
-            mobileNumber: normalizedMobile || '',
-            village: cleanVillage || undefined,
-            farmerCode: cleanCode || undefined,
+            mobileNumber: resolveOptionalFieldUpdate(
+              normalizedMobile,
+              existingFarmerToEdit.mobileNumber
+            ),
+            village: resolveOptionalFieldUpdate(cleanVillage, existingFarmerToEdit.village),
+            farmerCode: resolveOptionalFieldUpdate(
+              cleanCode,
+              existingFarmerToEdit.farmerCode
+            ),
           },
           { confirmCodeChange: true }
         );
@@ -509,7 +533,7 @@ export const FarmerRegistrationModal = ({
                 <View style={{ flex: 1, marginLeft: 8 }}>
                   <Text style={styles.duplicateAlertTitle}>मोबाइल नंबर पहले से मौजूद है</Text>
                   <Text style={styles.duplicateAlertText}>
-                    यह नंबर पहले से किसान "{duplicateFarmer.name}" (सट्टा: {duplicateFarmer.farmerCode || 'N/A'}) के नाम दर्ज है।
+                    यह नंबर पहले से किसान &ldquo;{duplicateFarmer.name}&rdquo; (सट्टा: {duplicateFarmer.farmerCode || 'N/A'}) के नाम दर्ज है।
                   </Text>
                   <TouchableOpacity
                     style={styles.selectExistingBtn}
@@ -518,7 +542,7 @@ export const FarmerRegistrationModal = ({
                     }}
                     activeOpacity={0.8}
                   >
-                    <Text style={styles.selectExistingBtnText}>मौजूदा किसान "{duplicateFarmer.name}" चुनें</Text>
+                    <Text style={styles.selectExistingBtnText}>मौजूदा किसान &ldquo;{duplicateFarmer.name}&rdquo; चुनें</Text>
                   </TouchableOpacity>
                 </View>
               </View>
@@ -602,7 +626,7 @@ export const FarmerRegistrationModal = ({
               <View style={styles.codeExistsNotice}>
                 <Ionicons name="alert-circle-outline" size={14} color="#B45309" />
                 <Text style={styles.codeExistsNoticeText}>
-                  कोड #{farmerCode.trim()} पहले से "{existingCodeFarmers[0].name}" के नाम दर्ज है — मोबाइल नंबर अनिवार्य है।
+                  कोड #{farmerCode.trim()} पहले से &ldquo;{existingCodeFarmers[0].name}&rdquo; के नाम दर्ज है — मोबाइल नंबर अनिवार्य है।
                 </Text>
               </View>
             )}
@@ -741,6 +765,62 @@ export const CaneOwnerPickerModal = ({
     return [...similar, ...extra];
   }, [farmers, searchQuery]);
 
+  const ownerKeyExtractor = useCallback((item: Farmer) => item.id, []);
+
+  const renderOwnerFarmer: ListRenderItem<Farmer> = useCallback(
+    ({ item: f }) => (
+      <TouchableOpacity
+        style={styles.farmerCard}
+        onPress={async () => {
+          await Haptics.selectionAsync();
+          onSelect(f);
+        }}
+        activeOpacity={0.75}
+      >
+        <View style={styles.farmerCardTop}>
+          <View style={styles.avatarCircle}>
+            <Text style={styles.avatarText}>{f.name.slice(0, 2)}</Text>
+          </View>
+          <View style={{ flex: 1, marginLeft: 10 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+              <Text style={styles.farmerCardName}>{f.name}</Text>
+              <IdentityStatusBadge status={f.identityStatus} />
+            </View>
+            {Boolean(f.fatherName) && (
+              <Text style={styles.farmerCardDetail}>
+                पिता: <Text style={{ color: '#1F2937', fontWeight: '500' }}>{f.fatherName}</Text>
+              </Text>
+            )}
+          </View>
+        </View>
+
+        <View style={styles.farmerCardBottom}>
+          {Boolean(f.farmerCode) && (
+            <View style={styles.detailRow}>
+              <Ionicons name="pricetag-outline" size={12} color="#15803D" />
+              <Text style={[styles.detailText, { color: '#15803D', fontWeight: '600' }]}>
+                सट्टा: #{f.farmerCode}
+              </Text>
+            </View>
+          )}
+          {Boolean(f.village) && (
+            <View style={styles.detailRow}>
+              <Ionicons name="location-outline" size={12} color="#6B7280" />
+              <Text style={styles.detailText}>{f.village}</Text>
+            </View>
+          )}
+          {Boolean(f.mobileNumber) && (
+            <View style={styles.detailRow}>
+              <Ionicons name="call-outline" size={12} color="#6B7280" />
+              <Text style={styles.detailText}>{formatMobileDisplay(f.mobileNumber)}</Text>
+            </View>
+          )}
+        </View>
+      </TouchableOpacity>
+    ),
+    [onSelect]
+  );
+
   if (!visible) return null;
 
   return (
@@ -785,67 +865,25 @@ export const CaneOwnerPickerModal = ({
               <ActivityIndicator color="#15803D" size="small" />
             </View>
           ) : (
-            <ScrollView style={styles.farmersList} showsVerticalScrollIndicator={false}>
-              {filteredFarmers.length === 0 ? (
+            <FlatList
+              data={filteredFarmers}
+              keyExtractor={ownerKeyExtractor}
+              renderItem={renderOwnerFarmer}
+              style={styles.farmersList}
+              showsVerticalScrollIndicator={false}
+              keyboardShouldPersistTaps="handled"
+              initialNumToRender={12}
+              maxToRenderPerBatch={10}
+              windowSize={5}
+              removeClippedSubviews={Platform.OS === 'android'}
+              ListEmptyComponent={
                 <View style={styles.emptyStateBox}>
                   <Ionicons name="person-outline" size={32} color="#9CA3AF" />
                   <Text style={styles.emptyStateTitle}>कोई किसान नहीं मिला</Text>
                   <Text style={styles.emptyStateDesc}>नीचे दिए बटन से नया गन्ना मालिक जोड़ें।</Text>
                 </View>
-              ) : (
-                filteredFarmers.map(f => (
-                  <TouchableOpacity
-                    key={f.id}
-                    style={styles.farmerCard}
-                    onPress={async () => {
-                      await Haptics.selectionAsync();
-                      onSelect(f);
-                    }}
-                    activeOpacity={0.75}
-                  >
-                    <View style={styles.farmerCardTop}>
-                      <View style={styles.avatarCircle}>
-                        <Text style={styles.avatarText}>{f.name.slice(0, 2)}</Text>
-                      </View>
-                      <View style={{ flex: 1, marginLeft: 10 }}>
-                        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-                          <Text style={styles.farmerCardName}>{f.name}</Text>
-                          <IdentityStatusBadge status={f.identityStatus} />
-                        </View>
-                        {Boolean(f.fatherName) && (
-                          <Text style={styles.farmerCardDetail}>
-                            पिता: <Text style={{ color: '#1F2937', fontWeight: '500' }}>{f.fatherName}</Text>
-                          </Text>
-                        )}
-                      </View>
-                    </View>
-
-                    <View style={styles.farmerCardBottom}>
-                      {Boolean(f.farmerCode) && (
-                        <View style={styles.detailRow}>
-                          <Ionicons name="pricetag-outline" size={12} color="#15803D" />
-                          <Text style={[styles.detailText, { color: '#15803D', fontWeight: '600' }]}>
-                            सट्टा: #{f.farmerCode}
-                          </Text>
-                        </View>
-                      )}
-                      {Boolean(f.village) && (
-                        <View style={styles.detailRow}>
-                          <Ionicons name="location-outline" size={12} color="#6B7280" />
-                          <Text style={styles.detailText}>{f.village}</Text>
-                        </View>
-                      )}
-                      {Boolean(f.mobileNumber) && (
-                        <View style={styles.detailRow}>
-                          <Ionicons name="call-outline" size={12} color="#6B7280" />
-                          <Text style={styles.detailText}>{formatMobileDisplay(f.mobileNumber)}</Text>
-                        </View>
-                      )}
-                    </View>
-                  </TouchableOpacity>
-                ))
-              )}
-            </ScrollView>
+              }
+            />
           )}
 
           {/* Footer: Add new button */}

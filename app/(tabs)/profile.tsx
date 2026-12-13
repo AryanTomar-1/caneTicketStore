@@ -1,7 +1,7 @@
 // ─── app/(tabs)/profile.tsx ───────────────────────────────────────────────────
 // Kisan Profile Screen matching Stitch design "kissan profile.png"
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useId } from 'react';
 import {
   View,
   Text,
@@ -17,11 +17,20 @@ import {
 } from 'react-native';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useIsFocused } from '@react-navigation/native';
 import { useRouter } from 'expo-router';
 import * as Haptics from 'expo-haptics';
 import * as Speech from 'expo-speech';
 import { ExpoSpeechRecognitionModule, useSpeechRecognitionEvent } from 'expo-speech-recognition';
-import { VoiceMicButton, isVoiceMicButtonActive } from '../../components/VoiceMicButton';
+import {
+  VoiceMicButton,
+  useVoiceLanguage,
+  getVoiceLanguage,
+  claimVoiceSession,
+  isVoiceSessionOwner,
+  releaseVoiceSession,
+  stopVoiceSession,
+} from '../../components/VoiceMicButton';
 import { sanitizeFarmerCode } from '../../utils/inputSanitizers';
 import Constants from 'expo-constants';
 import { useBackup } from '../../context/BackupContext';
@@ -30,7 +39,7 @@ import {
   saveFarmerProfile,
   formatDateTime,
 } from '../../utils/storage';
-import { getFarmerStats } from '../../utils/farmerStorage';
+import { getFarmerStats, ensureAppOwnerFarmerId } from '../../utils/farmerStorage';
 import {
   getAudioGuideEnabled,
   setAudioGuideEnabled,
@@ -41,6 +50,8 @@ import { Shadows } from '../../constants/theme';
 
 export default function ProfileScreen(): React.ReactElement {
   const insets = useSafeAreaInsets();
+  const isFocused = useIsFocused();
+  const voiceSessionId = useId();
   const router = useRouter();
   const { settings, refreshSettings } = useBackup();
 
@@ -62,6 +73,7 @@ export default function ProfileScreen(): React.ReactElement {
 
   // Audio Guide Switch State
   const [audioGuide, setAudioGuide] = useState<boolean>(true);
+  const [voiceLang, updateVoiceLang] = useVoiceLanguage();
 
   // Modals for About & Privacy Policy
   const [showAboutModal, setShowAboutModal] = useState<boolean>(false);
@@ -103,13 +115,36 @@ export default function ProfileScreen(): React.ReactElement {
   };
 
   // Voice Recognition Listeners
-  useSpeechRecognitionEvent('start', () => setIsVoiceListening(true));
+  useEffect(() => {
+    if (!isFocused && isVoiceSessionOwner(voiceSessionId)) {
+      stopVoiceSession(voiceSessionId);
+      setIsVoiceListening(false);
+      setActiveVoiceField(null);
+    }
+  }, [isFocused, voiceSessionId]);
+
+  useEffect(() => {
+    return () => {
+      if (isVoiceSessionOwner(voiceSessionId)) {
+        stopVoiceSession(voiceSessionId);
+      } else {
+        releaseVoiceSession(voiceSessionId);
+      }
+    };
+  }, [voiceSessionId]);
+
+  useSpeechRecognitionEvent('start', () => {
+    if (!isFocused || !isVoiceSessionOwner(voiceSessionId)) return;
+    setIsVoiceListening(true);
+  });
   useSpeechRecognitionEvent('end', () => {
+    if (!isVoiceSessionOwner(voiceSessionId)) return;
+    releaseVoiceSession(voiceSessionId);
     setIsVoiceListening(false);
     setActiveVoiceField(null);
   });
   useSpeechRecognitionEvent('result', event => {
-    if (isVoiceMicButtonActive()) return;
+    if (!isFocused || !isVoiceSessionOwner(voiceSessionId)) return;
     const text = event.results[0]?.transcript ?? '';
     if (!text) return;
     const clean = text.trim();
@@ -120,14 +155,16 @@ export default function ProfileScreen(): React.ReactElement {
     }
   });
   useSpeechRecognitionEvent('error', () => {
+    if (!isVoiceSessionOwner(voiceSessionId)) return;
+    releaseVoiceSession(voiceSessionId);
     setIsVoiceListening(false);
     setActiveVoiceField(null);
   });
 
   const startVoiceInput = async (field: 'name' | 'fatherName') => {
     try {
-      if (isVoiceListening) {
-        ExpoSpeechRecognitionModule.stop();
+      if (isVoiceSessionOwner(voiceSessionId) && isVoiceListening) {
+        stopVoiceSession(voiceSessionId);
         setIsVoiceListening(false);
         setActiveVoiceField(null);
         return;
@@ -137,12 +174,17 @@ export default function ProfileScreen(): React.ReactElement {
         Alert.alert('माइक्रोफ़ोन अनुमति आवश्यक है', 'बोलकर नाम भरने के लिए कृपया माइक्रोफ़ोन की अनुमति दें।');
         return;
       }
+      claimVoiceSession(voiceSessionId, () => {
+        setIsVoiceListening(false);
+        setActiveVoiceField(null);
+      });
       setActiveVoiceField(field);
       setIsVoiceListening(true);
       await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-      ExpoSpeechRecognitionModule.start({ lang: 'hi-IN', interimResults: true });
+      ExpoSpeechRecognitionModule.start({ lang: getVoiceLanguage(), interimResults: true });
     } catch (e) {
       console.warn('Voice recognition error:', e);
+      releaseVoiceSession(voiceSessionId);
       setIsVoiceListening(false);
       setActiveVoiceField(null);
     }
@@ -166,12 +208,14 @@ export default function ProfileScreen(): React.ReactElement {
       return;
     }
     const updated: FarmerProfile = {
+      ...profile,
       name: editName.trim(),
       fatherName: editFatherName.trim(),
       farmer_code: editCode.trim() || profile.farmer_code,
     };
     await saveFarmerProfile(updated);
-    setProfile(updated);
+    const resolvedProfile = await ensureAppOwnerFarmerId(updated);
+    setProfile(resolvedProfile);
     setShowEditModal(false);
     await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     Alert.alert('सफलता', 'किसान प्रोफाइल अपडेट हो गई।');
@@ -465,6 +509,71 @@ export default function ProfileScreen(): React.ReactElement {
               trackColor={{ false: '#D1D5DB', true: '#86EFAC' }}
               thumbColor={audioGuide ? '#15803D' : '#F4F4F5'}
             />
+          </View>
+
+          <View style={styles.settingDivider} />
+
+          {/* Mic Language Setting (Hindi / English) */}
+          <View style={styles.settingRow}>
+            <View style={styles.settingIconBoxBlue}>
+              <Ionicons name="mic-outline" size={20} color="#2563EB" />
+            </View>
+            <View style={styles.settingTexts}>
+              <Text style={styles.settingTitle}>माइक की भाषा (Mic Language)</Text>
+              <Text style={[styles.settingSubtitle, { color: '#15803D' }]}>
+                {voiceLang === 'hi-IN'
+                  ? 'हिंदी (बोलने पर हिंदी में लिखेगा)'
+                  : 'English (बोलने पर English में लिखेगा)'}
+              </Text>
+            </View>
+            <View style={{ flexDirection: 'row', backgroundColor: '#F1F5F9', borderRadius: 10, padding: 3, gap: 2 }}>
+              <TouchableOpacity
+                onPress={async () => {
+                  await Haptics.selectionAsync();
+                  await updateVoiceLang('hi-IN');
+                }}
+                style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: 8,
+                  backgroundColor: voiceLang === 'hi-IN' ? '#15803D' : 'transparent',
+                }}
+                activeOpacity={0.75}
+              >
+                <Text
+                  style={{
+                    fontSize: 12,
+                    fontWeight: '700',
+                    color: voiceLang === 'hi-IN' ? '#FFFFFF' : '#475569',
+                  }}
+                >
+                  हिंदी
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={async () => {
+                  await Haptics.selectionAsync();
+                  await updateVoiceLang('en-IN');
+                }}
+                style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: 8,
+                  backgroundColor: voiceLang === 'en-IN' ? '#15803D' : 'transparent',
+                }}
+                activeOpacity={0.75}
+              >
+                <Text
+                  style={{
+                    fontSize: 12,
+                    fontWeight: '700',
+                    color: voiceLang === 'en-IN' ? '#FFFFFF' : '#475569',
+                  }}
+                >
+                  EN
+                </Text>
+              </TouchableOpacity>
+            </View>
           </View>
 
           <View style={styles.settingDivider} />

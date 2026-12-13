@@ -32,6 +32,7 @@ import {
   FarmerRegistrationModal,
 } from '../components/FarmerDirectoryModal';
 import { VoiceMicButton } from '../components/VoiceMicButton';
+import { matchesSearchQuery } from '../utils/transliterate';
 
 type FilterTab = 'all' | 'verified' | 'incomplete' | 'provisional';
 
@@ -97,11 +98,11 @@ export default function FarmersScreen(): React.ReactElement {
       // 2. Search Query (Name, Father, Mobile, Code, Village)
       if (!q) return true;
 
-      const nameMatch = farmer.name?.toLowerCase().includes(q);
-      const fatherMatch = farmer.fatherName?.toLowerCase().includes(q);
+      const nameMatch = matchesSearchQuery(farmer.name, q);
+      const fatherMatch = matchesSearchQuery(farmer.fatherName, q);
       const mobileMatch = farmer.mobileNumber?.includes(q);
-      const codeMatch = farmer.farmerCode?.toLowerCase().includes(q);
-      const villageMatch = farmer.village?.toLowerCase().includes(q);
+      const codeMatch = matchesSearchQuery(farmer.farmerCode, q);
+      const villageMatch = matchesSearchQuery(farmer.village, q);
 
       return Boolean(nameMatch || fatherMatch || mobileMatch || codeMatch || villageMatch);
     });

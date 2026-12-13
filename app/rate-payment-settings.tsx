@@ -23,6 +23,7 @@ import {
   setCaneRate,
   getMillPaymentSettings,
   setMillPaymentSettings,
+  clearMillPaymentSettings,
 } from '../utils/storage';
 import {
   compareDDMMYYYY,
@@ -47,7 +48,7 @@ export default function RatePaymentSettingsScreen(): React.ReactElement {
   const [showProfileSidebar, setShowProfileSidebar] = useState<boolean>(false);
 
   // Form states
-  const [rateInput, setRateInput] = useState<string>('370');
+  const [rateInput, setRateInput] = useState<string>('');
   const [cutoffInput, setCutoffInput] = useState<string>('');
   const [validationErrors, setValidationErrors] = useState<{ [key: string]: string }>({});
 
@@ -58,9 +59,9 @@ export default function RatePaymentSettingsScreen(): React.ReactElement {
     setLoading(true);
     setValidationErrors({});
     try {
-      // 1. Load Rate
+      // 1. Load Rate (leave empty when unset; 370 is placeholder only)
       const r = await getCaneRate(selectedSeason);
-      setRateInput(r || '370');
+      setRateInput(r || '');
 
       // 2. Load Mill Payment Settings
       const ms = await getMillPaymentSettings(selectedSeason);
@@ -191,11 +192,11 @@ export default function RatePaymentSettingsScreen(): React.ReactElement {
       // 1. Save Cane Rate
       await setCaneRate(selectedSeason, cleanRate);
 
-      // 2. Save Mill Payment Cutoff Date
+      // 2. Save or clear Mill Payment Cutoff Date
       if (cleanCutoff) {
         await setMillPaymentSettings(selectedSeason, { paidUntilDate: cleanCutoff });
       } else {
-        await setMillPaymentSettings(selectedSeason, { paidUntilDate: '' });
+        await clearMillPaymentSettings(selectedSeason);
       }
 
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);

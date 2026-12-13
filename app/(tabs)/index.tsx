@@ -19,7 +19,14 @@ import * as Haptics from 'expo-haptics';
 import * as Speech from 'expo-speech';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { ExpoSpeechRecognitionModule, useSpeechRecognitionEvent } from 'expo-speech-recognition';
-import { isVoiceMicButtonActive } from '../../components/VoiceMicButton';
+import {
+  getVoiceLanguage,
+  claimVoiceSession,
+  isVoiceSessionOwner,
+  releaseVoiceSession,
+  stopVoiceSession,
+} from '../../components/VoiceMicButton';
+import { matchesSearchQuery } from '../../utils/transliterate';
 
 import { Colors, Typography, Spacing, Radii, Shadows } from '../../constants/theme';
 import SeasonSelector from '../../components/SeasonSelector';
@@ -29,7 +36,6 @@ import { useSeason } from '../../context/SeasonContext';
 import { useBackup } from '../../context/BackupContext';
 import {
   getRecentFarmers,
-  getSeasonStats,
   getTicketsBySeason,
   getMillPaymentSettings,
   getCaneRate,
@@ -113,29 +119,50 @@ export default function HomeScreen(): React.ReactElement {
   };
 
   // ── Speech Recognition for Search ──────────────────────────────────────────
+  const voiceSessionId = React.useId();
+
+  useEffect(() => {
+    if (!isFocused && isVoiceSessionOwner(voiceSessionId)) {
+      stopVoiceSession(voiceSessionId);
+      setIsSearchListening(false);
+    }
+  }, [isFocused, voiceSessionId]);
+
+  useEffect(() => {
+    return () => {
+      if (isVoiceSessionOwner(voiceSessionId)) {
+        stopVoiceSession(voiceSessionId);
+      } else {
+        releaseVoiceSession(voiceSessionId);
+      }
+    };
+  }, [voiceSessionId]);
+
   useSpeechRecognitionEvent('start', () => {
-    if (!isFocused) return;
+    if (!isFocused || !isVoiceSessionOwner(voiceSessionId)) return;
     setIsSearchListening(true);
   });
   useSpeechRecognitionEvent('end', () => {
-    if (!isFocused) return;
+    if (!isVoiceSessionOwner(voiceSessionId)) return;
+    releaseVoiceSession(voiceSessionId);
     setIsSearchListening(false);
   });
   useSpeechRecognitionEvent('result', event => {
-    if (!isFocused || isVoiceMicButtonActive()) return;
+    if (!isFocused || !isVoiceSessionOwner(voiceSessionId)) return;
     const text = event.results[0]?.transcript ?? '';
     if (text) {
       setSearchQuery(text);
     }
   });
   useSpeechRecognitionEvent('error', () => {
-    if (!isFocused) return;
+    if (!isVoiceSessionOwner(voiceSessionId)) return;
+    releaseVoiceSession(voiceSessionId);
     setIsSearchListening(false);
   });
 
   const handleToggleVoiceSearch = async () => {
-    if (isSearchListening) {
-      ExpoSpeechRecognitionModule.stop();
+    if (isVoiceSessionOwner(voiceSessionId) && isSearchListening) {
+      stopVoiceSession(voiceSessionId);
       setIsSearchListening(false);
       return;
     }
@@ -148,11 +175,13 @@ export default function HomeScreen(): React.ReactElement {
         );
         return;
       }
+      claimVoiceSession(voiceSessionId, () => setIsSearchListening(false));
       setIsSearchListening(true);
       await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-      ExpoSpeechRecognitionModule.start({ lang: 'hi-IN', interimResults: true });
+      ExpoSpeechRecognitionModule.start({ lang: getVoiceLanguage(), interimResults: true });
     } catch (e) {
       console.warn('Voice search error:', e);
+      releaseVoiceSession(voiceSessionId);
       setIsSearchListening(false);
     }
   };
@@ -162,29 +191,28 @@ export default function HomeScreen(): React.ReactElement {
     try {
       setIsLoading(true);
 
-      // 0. Profile for Kisan Hisaab
-      const prof = await getFarmerProfile();
+      // Load all dashboard dependencies in parallel and derive season stats
+      // directly from seasonTickets to avoid reading/parsing the season key twice.
+      const [prof, recent, seasonTickets, caneRateStr, millSettings] = await Promise.all([
+        getFarmerProfile(),
+        getRecentFarmers(4),
+        getTicketsBySeason(selectedSeason),
+        getCaneRate(selectedSeason),
+        getMillPaymentSettings(selectedSeason),
+      ]);
+
       setFarmerProfile(prof);
-
-      // 1. Recent Farmers (up to 4 items for Home design)
-      const recent = await getRecentFarmers(4);
       setRecentFarmers(recent);
-
-      // 2. Season Stats
-      const stats = await getSeasonStats(selectedSeason);
-      setSeasonStats({
-        totalTickets: stats.totalTickets || 0,
-        totalQuantity: stats.totalQuantity || 0,
-      });
-
-      // 3. Tickets, Rate & Payments
-      const seasonTickets = await getTicketsBySeason(selectedSeason);
       setTickets(seasonTickets);
 
-      const caneRateStr = await getCaneRate(selectedSeason);
+      const totalQuantity = seasonTickets.reduce((sum, t) => sum + (Number(t.quantity) || 0), 0);
+      setSeasonStats({
+        totalTickets: seasonTickets.length,
+        totalQuantity,
+      });
+
       const rateVal = parseFloat(caneRateStr) || 0;
       setCurrentSeasonRate(rateVal);
-      const millSettings = await getMillPaymentSettings(selectedSeason);
 
       let received = 0;
       let pending = 0;
@@ -240,12 +268,12 @@ export default function HomeScreen(): React.ReactElement {
 
   const matchingFarmers = useMemo(() => {
     if (!searchQuery.trim()) return [];
-    const q = searchQuery.trim().toLowerCase();
+    const q = searchQuery.trim();
     return allFarmers.filter(
       f =>
-        f.name.toLowerCase().includes(q) ||
-        f.farmer_code.toLowerCase().includes(q) ||
-        (f.fatherName && f.fatherName.toLowerCase().includes(q))
+        matchesSearchQuery(f.name, q) ||
+        matchesSearchQuery(f.farmer_code, q) ||
+        matchesSearchQuery(f.fatherName, q)
     );
   }, [allFarmers, searchQuery]);
 
@@ -443,7 +471,7 @@ export default function HomeScreen(): React.ReactElement {
                 </View>
                 <Text style={styles.emptySearchTitle}>कोई किसान नहीं मिला</Text>
                 <Text style={styles.emptySearchSubtitle}>
-                  "{searchQuery}" नाम या कोड से कोई किसान दर्ज नहीं है।
+                  &ldquo;{searchQuery}&rdquo; नाम या कोड से कोई किसान दर्ज नहीं है।
                 </Text>
                 <View style={styles.emptySearchActionsRow}>
                   <TouchableOpacity

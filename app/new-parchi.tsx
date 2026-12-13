@@ -36,13 +36,13 @@ import {
   getTicketByFarmer_code,
   saveTicket,
   getFarmerProfile,
-  saveFarmerProfile,
 } from '../utils/storage';
 import {
   lookupFarmersForParchi,
   associateFarmerCode,
   getAllFarmers,
   validateFarmerForParchiSave,
+  ensureAppOwnerFarmerId,
 } from '../utils/farmerStorage';
 import {
   FarmerSelectionModal,
@@ -54,7 +54,11 @@ import {
 } from '../components/FarmerDirectoryModal';
 import {
   VoiceMicButton,
-  isVoiceMicButtonActive,
+  getVoiceLanguage,
+  claimVoiceSession,
+  isVoiceSessionOwner,
+  releaseVoiceSession,
+  stopVoiceSession,
   parseVoiceDate,
 } from '../components/VoiceMicButton';
 import { Colors, Shadows } from '../constants/theme';
@@ -63,7 +67,7 @@ export default function AddParchiScreen(): React.ReactElement {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const isFocused = useIsFocused();
-  const params = useLocalSearchParams<{ farmer_code?: string; name?: string; fatherName?: string }>();
+  const params = useLocalSearchParams<{ farmer_code?: string; name?: string; fatherName?: string; mode?: string }>();
   const { selectedSeason } = useSeason();
   const { keyboardHeight } = useKeyboard();
   const { enqueueSave } = useBackup();
@@ -133,12 +137,23 @@ export default function AddParchiScreen(): React.ReactElement {
   const parchiNameRef = useRef('');
   const ownerNameRef = useRef('');
 
-  selectedFarmerRef.current = selectedFarmer;
-  selectedOwnerRef.current = selectedCaneOwnerFarmer;
-  showParchiSuggestionsRef.current = showParchiNameSuggestions;
-  showOwnerSuggestionsRef.current = showOwnerNameSuggestions;
-  parchiNameRef.current = formData.name;
-  ownerNameRef.current = ownerNameInput;
+  const hasHandledVoiceModeRef = useRef(false);
+
+  useEffect(() => {
+    selectedFarmerRef.current = selectedFarmer;
+    selectedOwnerRef.current = selectedCaneOwnerFarmer;
+    showParchiSuggestionsRef.current = showParchiNameSuggestions;
+    showOwnerSuggestionsRef.current = showOwnerNameSuggestions;
+    parchiNameRef.current = formData.name;
+    ownerNameRef.current = ownerNameInput;
+  }, [
+    selectedFarmer,
+    selectedCaneOwnerFarmer,
+    showParchiNameSuggestions,
+    showOwnerNameSuggestions,
+    formData.name,
+    ownerNameInput,
+  ]);
 
   const markParchiTouchInside = () => {
     suppressParchiTouchRef.current = true;
@@ -303,22 +318,10 @@ export default function AddParchiScreen(): React.ReactElement {
       .then(async profile => {
         if (profile.farmerId) {
           setLoggedInUserFarmerId(profile.farmerId);
-        } else {
-          try {
-            const allF = await getAllFarmers();
-            let found = profile.farmer_code
-              ? allF.find(f => f.farmerCode && f.farmerCode.toLowerCase() === profile.farmer_code.toLowerCase())
-              : null;
-            if (!found && profile.name) {
-              found = allF.find(f => f.name.toLowerCase() === profile.name.toLowerCase());
-            }
-            if (found) {
-              profile.farmerId = found.id;
-              await saveFarmerProfile(profile);
-              setLoggedInUserFarmerId(found.id);
-            }
-          } catch {
-            // ignore
+        } else if (profile.name?.trim()) {
+          const resolved = await ensureAppOwnerFarmerId(profile);
+          if (resolved.farmerId) {
+            setLoggedInUserFarmerId(resolved.farmerId);
           }
         }
       })
@@ -350,19 +353,39 @@ export default function AddParchiScreen(): React.ReactElement {
     }
   }, [params?.farmer_code, params?.name, params?.fatherName]);
 
+  const voiceSessionId = React.useId();
+
+  useEffect(() => {
+    if (!isFocused && isVoiceSessionOwner(voiceSessionId)) {
+      stopVoiceSession(voiceSessionId);
+      setIsListening(false);
+    }
+  }, [isFocused, voiceSessionId]);
+
+  useEffect(() => {
+    return () => {
+      if (isVoiceSessionOwner(voiceSessionId)) {
+        stopVoiceSession(voiceSessionId);
+      } else {
+        releaseVoiceSession(voiceSessionId);
+      }
+    };
+  }, [voiceSessionId]);
+
   // ── STT Voice Recognition Listeners ────────────────────────────────────────
   useSpeechRecognitionEvent('start', () => {
-    if (!isFocused || mode !== 'single') return;
+    if (!isFocused || mode !== 'single' || !isVoiceSessionOwner(voiceSessionId)) return;
     setIsListening(true);
   });
 
   useSpeechRecognitionEvent('end', () => {
-    if (!isFocused || mode !== 'single') return;
+    if (!isVoiceSessionOwner(voiceSessionId)) return;
+    releaseVoiceSession(voiceSessionId);
     setIsListening(false);
   });
 
   useSpeechRecognitionEvent('result', event => {
-    if (!isFocused || mode !== 'single' || isVoiceMicButtonActive()) return;
+    if (!isFocused || mode !== 'single' || !isVoiceSessionOwner(voiceSessionId)) return;
     const text = event.results[0]?.transcript ?? '';
     if (!text) return;
 
@@ -408,10 +431,11 @@ export default function AddParchiScreen(): React.ReactElement {
       if (qtyMatch && qtyMatch[1]) {
         setFormData(prev => ({ ...prev, quantity: qtyMatch[1] }));
       }
-      if (text.includes('मेरा') || text.includes('खुद')) {
+      const lowerText = text.toLowerCase();
+      if (text.includes('मेरा') || text.includes('खुद') || lowerText.includes('my') || lowerText.includes('self')) {
         setOwnerType('self');
         setFormData(prev => ({ ...prev, caneOwner: 'मेरा गन्ना' }));
-      } else if (text.includes('अन्य') || text.includes('दूसरे')) {
+      } else if (text.includes('अन्य') || text.includes('दूसरे') || lowerText.includes('other')) {
         setOwnerType('other');
       }
       setVoiceBannerMsg(`सुना: "${text}"`);
@@ -419,13 +443,14 @@ export default function AddParchiScreen(): React.ReactElement {
   });
 
   useSpeechRecognitionEvent('error', () => {
-    if (!isFocused || mode !== 'single') return;
+    if (!isVoiceSessionOwner(voiceSessionId)) return;
+    releaseVoiceSession(voiceSessionId);
     setIsListening(false);
   });
 
   const startVoiceFor = async (target: 'farmer_code' | 'ownerName' | 'quantity' | 'name' | 'fatherName' | 'comment' | 'general') => {
-    if (isListening) {
-      ExpoSpeechRecognitionModule.stop();
+    if (isVoiceSessionOwner(voiceSessionId) && isListening) {
+      stopVoiceSession(voiceSessionId);
       setIsListening(false);
       return;
     }
@@ -436,6 +461,7 @@ export default function AddParchiScreen(): React.ReactElement {
         setShowMicPermissionAlert(true);
         return;
       }
+      claimVoiceSession(voiceSessionId, () => setIsListening(false));
       await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
       setIsListening(true);
       if (target === 'quantity') {
@@ -451,12 +477,28 @@ export default function AddParchiScreen(): React.ReactElement {
       } else {
         setVoiceBannerMsg('कृपया विवरण बोलें...');
       }
-      ExpoSpeechRecognitionModule.start({ lang: 'hi-IN', interimResults: true });
+      ExpoSpeechRecognitionModule.start({ lang: getVoiceLanguage(), interimResults: true });
     } catch (e) {
       console.warn('STT error:', e);
+      releaseVoiceSession(voiceSessionId);
       setIsListening(false);
     }
   };
+
+  useEffect(() => {
+    if (params?.mode !== 'voice') {
+      hasHandledVoiceModeRef.current = false;
+      return;
+    }
+    if (!isFocused || hasHandledVoiceModeRef.current) return;
+    hasHandledVoiceModeRef.current = true;
+    setMode('single');
+    const timer = setTimeout(() => {
+      void startVoiceFor('general');
+    }, 250);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [params?.mode, isFocused]);
 
   // ── Farmer lookup from Central Directory ──────────────────────────────────
   const findFarmer = async (farmer_code: string, currentName?: string) => {
@@ -671,6 +713,8 @@ export default function AddParchiScreen(): React.ReactElement {
   // ── Save Ticket to Storage ─────────────────────────────────────────────────
   const handleSaveTicket = async (): Promise<void> => {
     if (isSavingRef.current || isLoading) return;
+    isSavingRef.current = true;
+    try {
 
     const errors: typeof validationErrors = {};
 
@@ -859,6 +903,9 @@ export default function AddParchiScreen(): React.ReactElement {
       const msg = e instanceof Error ? e.message : 'सहेजने में समस्या।';
       Alert.alert('त्रुटि', msg);
     }
+    } finally {
+      isSavingRef.current = false;
+    }
   };
 
   const performSave = async (
@@ -917,6 +964,7 @@ export default function AddParchiScreen(): React.ReactElement {
     } catch (e: any) {
       const msg = e instanceof Error ? e.message : 'सहेजने में समस्या। कृपया पुनः प्रयास करें।';
       Alert.alert('सहेजने में त्रुटि', msg);
+    } finally {
       isSavingRef.current = false;
       setIsLoading(false);
     }
@@ -1725,10 +1773,10 @@ export default function AddParchiScreen(): React.ReactElement {
           <TouchableOpacity
             style={[
               styles.primarySaveButton,
-              (isLoading || isSavingRef.current) && styles.primarySaveButtonDisabled,
+              isLoading && styles.primarySaveButtonDisabled,
             ]}
             onPress={handleSaveTicket}
-            disabled={isLoading || isSavingRef.current}
+            disabled={isLoading}
             activeOpacity={0.85}
           >
             {isLoading ? (
@@ -1817,7 +1865,15 @@ export default function AddParchiScreen(): React.ReactElement {
       />
 
       {/* ── 2. Duplicate Parchi Warning Modal ── */}
-      <Modal visible={duplicateModalVisible} transparent animationType="fade">
+      <Modal
+        visible={duplicateModalVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => {
+          setDuplicateModalVisible(false);
+          isSavingRef.current = false;
+        }}
+      >
         <View style={styles.modalBackdrop}>
           <View style={styles.modalCard}>
             <View style={styles.warningIconCircle}>
@@ -1825,7 +1881,7 @@ export default function AddParchiScreen(): React.ReactElement {
             </View>
             <Text style={styles.modalTitle}>डुप्लीकेट पर्ची की चेतावनी</Text>
             <Text style={styles.modalDesc}>
-              किसान "{duplicateInfo?.name}" के लिए {duplicateInfo?.date} की पर्ची पहले से दर्ज है।
+              किसान &ldquo;{duplicateInfo?.name}&rdquo; के लिए {duplicateInfo?.date} की पर्ची पहले से दर्ज है।
             </Text>
             <View style={styles.duplicateNoticeBox}>
               <Ionicons name="information-circle" size={16} color="#92400E" />
@@ -1862,7 +1918,12 @@ export default function AddParchiScreen(): React.ReactElement {
       </Modal>
 
       {/* ── 3. Success Receipt Modal ── */}
-      <Modal visible={successModalVisible} transparent animationType="slide">
+      <Modal
+        visible={successModalVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={handleAddNewAfterSuccess}
+      >
         <View style={styles.modalBackdrop}>
           <View style={[styles.modalCard, { paddingVertical: 24 }]}>
             <View style={styles.successIconCircle}>
@@ -1924,7 +1985,12 @@ export default function AddParchiScreen(): React.ReactElement {
       </Modal>
 
       {/* ── 4. Microphone Permission Dialog Modal ── */}
-      <Modal visible={showMicPermissionAlert} transparent animationType="fade">
+      <Modal
+        visible={showMicPermissionAlert}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setShowMicPermissionAlert(false)}
+      >
         <View style={styles.modalBackdrop}>
           <View style={styles.modalCard}>
             <View style={[styles.warningIconCircle, { backgroundColor: '#FEE2E2' }]}>

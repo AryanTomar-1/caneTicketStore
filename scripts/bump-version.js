@@ -1,3 +1,4 @@
+/* global __dirname */
 // scripts/bump-version.js
 // Automatically increments the patch version in app.json, package.json, and docs/version.json
 // e.g. 1.0.0 -> 1.0.1 -> 1.0.2
@@ -53,7 +54,7 @@ try {
     try {
       const existing = JSON.parse(fs.readFileSync(versionJsonPath, 'utf8'));
       versionData = { ...existing, latestVersion: newVersion };
-    } catch (e) {}
+    } catch {}
   }
   fs.writeFileSync(versionJsonPath, JSON.stringify(versionData, null, 2) + '\n', 'utf8');
 

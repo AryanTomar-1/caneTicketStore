@@ -33,6 +33,7 @@ export interface SyncQueueItem {
   seasonId: string;
   operation: SyncOperation;
   enqueuedAt: string;
+  queueNonce?: string;
   retryCount: number;
   lastAttemptAt?: string;
   status: SyncStatus;

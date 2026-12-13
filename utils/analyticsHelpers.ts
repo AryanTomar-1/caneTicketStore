@@ -145,11 +145,24 @@ export const getFarmerBreakdown = (tickets: Ticket[], gannaType: GannaType = 'me
   summary: AnalyticsSummary;
 } => {
   const filtered = filterByGannaType(tickets, gannaType);
+  const norm = (val?: string) => (val || '').trim().toLowerCase();
 
   const farmerMap: Record<string, { name: string; farmer_code: string; owner: string; quintals: number; slips: number }> = {};
 
   for (const t of filtered) {
-    const key = t.farmer_code || t.name;
+    const parchiId = t.parchiFarmerId || t.farmerId;
+    const parchiKey = parchiId
+      ? `uuid:${parchiId}`
+      : `legacy:${norm(t.farmer_code)}:${norm(t.name) || 'unknown'}`;
+
+    let key = parchiKey;
+    if (gannaType === 'durso') {
+      const ownerKey = t.caneOwnerFarmerId
+        ? `ownerUuid:${t.caneOwnerFarmerId}`
+        : `ownerName:${norm(t.caneOwner) || 'unknown'}`;
+      key = `${parchiKey}::${ownerKey}`;
+    }
+
     if (!farmerMap[key]) {
       farmerMap[key] = { name: t.name, farmer_code: t.farmer_code, owner: t.caneOwner, quintals: 0, slips: 0 };
     }

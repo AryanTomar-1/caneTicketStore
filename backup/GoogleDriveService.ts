@@ -467,11 +467,12 @@ export const uploadJsonFile = async (
 
   const method = existingFileId ? 'PATCH' : 'POST';
 
+  // Let React Native / fetch compute Content-Length from the UTF-8 encoded body
+  // automatically (JS string.length counts UTF-16 code units, not UTF-8 bytes).
   const resp = await driveRequest(url, {
     method,
     headers: {
       'Content-Type': `multipart/related; boundary="${boundary}"`,
-      'Content-Length': String(multipartBody.length),
     },
     body: multipartBody,
   });

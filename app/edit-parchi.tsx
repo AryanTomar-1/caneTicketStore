@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useId } from 'react';
 import {
   View,
   Text,
@@ -12,6 +12,7 @@ import {
   Modal,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useIsFocused } from '@react-navigation/native';
 import { useRouter, useLocalSearchParams } from 'expo-router';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
@@ -42,6 +43,7 @@ import {
   sanitizeFarmerCode,
 } from '../utils/inputSanitizers';
 import { Ticket, Farmer } from '../types';
+import { getAllSeasons } from '../utils/season';
 import ProfileSidebar from '../components/ProfileSidebar';
 import {
   FarmerNameSuggestionList,
@@ -49,7 +51,11 @@ import {
 } from '../components/FarmerDirectoryModal';
 import {
   VoiceMicButton,
-  isVoiceMicButtonActive,
+  getVoiceLanguage,
+  claimVoiceSession,
+  isVoiceSessionOwner,
+  releaseVoiceSession,
+  stopVoiceSession,
   parseVoiceDate,
 } from '../components/VoiceMicButton';
 import { useSeason } from '../context/SeasonContext';
@@ -58,6 +64,8 @@ import { Shadows } from '../constants/theme';
 
 export default function EditParchiScreen(): React.ReactElement {
   const insets = useSafeAreaInsets();
+  const isFocused = useIsFocused();
+  const voiceSessionId = useId();
   const router = useRouter();
   const { id, seasonId: paramSeasonId } = useLocalSearchParams<{ id: string; seasonId?: string }>();
   const { selectedSeason } = useSeason();
@@ -65,6 +73,7 @@ export default function EditParchiScreen(): React.ReactElement {
   const { enqueueSave } = useBackup();
 
   const [ticket, setTicket] = useState<Ticket | null>(null);
+  const [resolvedSeason, setResolvedSeason] = useState<string>(season);
   const [allTickets, setAllTickets] = useState<Ticket[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [isSaving, setIsSaving] = useState<boolean>(false);
@@ -106,12 +115,21 @@ export default function EditParchiScreen(): React.ReactElement {
   const formNameRef = useRef('');
   const formOwnerRef = useRef('');
 
-  selectedParchiRef.current = selectedParchiFarmer;
-  selectedOwnerRef.current = selectedCaneOwnerFarmer;
-  showParchiSuggestionsRef.current = showParchiNameSuggestions;
-  showOwnerSuggestionsRef.current = showOwnerNameSuggestions;
-  formNameRef.current = form.name;
-  formOwnerRef.current = form.caneOwner;
+  useEffect(() => {
+    selectedParchiRef.current = selectedParchiFarmer;
+    selectedOwnerRef.current = selectedCaneOwnerFarmer;
+    showParchiSuggestionsRef.current = showParchiNameSuggestions;
+    showOwnerSuggestionsRef.current = showOwnerNameSuggestions;
+    formNameRef.current = form.name;
+    formOwnerRef.current = form.caneOwner;
+  }, [
+    selectedParchiFarmer,
+    selectedCaneOwnerFarmer,
+    showParchiNameSuggestions,
+    showOwnerNameSuggestions,
+    form.name,
+    form.caneOwner,
+  ]);
 
   const markParchiTouchInside = () => {
     suppressParchiTouchRef.current = true;
@@ -154,9 +172,28 @@ export default function EditParchiScreen(): React.ReactElement {
     if (!id) return;
     try {
       setLoading(true);
-      const tickets = await getTicketsBySeason(season);
+      let targetSeason = season;
+      let tickets = await getTicketsBySeason(targetSeason);
+      let found = tickets.find(t => t.id === id);
+
+      if (!found && !paramSeasonId) {
+        for (const s of getAllSeasons()) {
+          if (s.id === targetSeason) continue;
+          const seasonTickets = await getTicketsBySeason(s.id);
+          const candidate = seasonTickets.find(t => t.id === id);
+          if (candidate) {
+            found = candidate;
+            tickets = seasonTickets;
+            targetSeason = candidate.seasonId || s.id;
+            break;
+          }
+        }
+      } else if (found?.seasonId) {
+        targetSeason = found.seasonId;
+      }
+
+      setResolvedSeason(targetSeason);
       setAllTickets(tickets);
-      const found = tickets.find(t => t.id === id);
       if (found) {
         setTicket(found);
         const isSelf = found.caneOwner === 'मेरा गन्ना';
@@ -176,7 +213,7 @@ export default function EditParchiScreen(): React.ReactElement {
     } finally {
       setLoading(false);
     }
-  }, [id, season]);
+  }, [id, paramSeasonId, season]);
 
   const loadDirectoryFarmers = useCallback(async () => {
     try {
@@ -216,15 +253,36 @@ export default function EditParchiScreen(): React.ReactElement {
   }, [ticket, allDirectoryFarmers]);
 
   // ── Speech Recognition ─────────────────────────────────────────────────────
+  useEffect(() => {
+    if (!isFocused && isVoiceSessionOwner(voiceSessionId)) {
+      stopVoiceSession(voiceSessionId);
+      setIsListening(false);
+      setActiveMicField(null);
+    }
+  }, [isFocused, voiceSessionId]);
+
+  useEffect(() => {
+    return () => {
+      if (isVoiceSessionOwner(voiceSessionId)) {
+        stopVoiceSession(voiceSessionId);
+      } else {
+        releaseVoiceSession(voiceSessionId);
+      }
+    };
+  }, [voiceSessionId]);
+
   useSpeechRecognitionEvent('start', () => {
+    if (!isFocused || !isVoiceSessionOwner(voiceSessionId)) return;
     setIsListening(true);
   });
   useSpeechRecognitionEvent('end', () => {
+    if (!isVoiceSessionOwner(voiceSessionId)) return;
+    releaseVoiceSession(voiceSessionId);
     setIsListening(false);
     setActiveMicField(null);
   });
   useSpeechRecognitionEvent('result', event => {
-    if (isVoiceMicButtonActive()) return;
+    if (!isFocused || !isVoiceSessionOwner(voiceSessionId)) return;
     const text = event.results[0]?.transcript ?? '';
     if (!text || !activeMicField) return;
 
@@ -253,10 +311,13 @@ export default function EditParchiScreen(): React.ReactElement {
     } else if (activeMicField === 'comment') {
       setForm(prev => ({ ...prev, comment: sanitizeComment(text) }));
     }
+    releaseVoiceSession(voiceSessionId);
     setActiveMicField(null);
     setIsListening(false);
   });
   useSpeechRecognitionEvent('error', () => {
+    if (!isVoiceSessionOwner(voiceSessionId)) return;
+    releaseVoiceSession(voiceSessionId);
     setIsListening(false);
     setActiveMicField(null);
   });
@@ -266,8 +327,8 @@ export default function EditParchiScreen(): React.ReactElement {
 
   const startVoiceInput = async (field: 'code' | 'name' | 'fatherName' | 'ownerName' | 'quantity' | 'comment') => {
     try {
-      if (isListening) {
-        ExpoSpeechRecognitionModule.stop();
+      if (isVoiceSessionOwner(voiceSessionId) && isListening) {
+        stopVoiceSession(voiceSessionId);
         setIsListening(false);
         setActiveMicField(null);
         return;
@@ -280,12 +341,17 @@ export default function EditParchiScreen(): React.ReactElement {
         );
         return;
       }
+      claimVoiceSession(voiceSessionId, () => {
+        setIsListening(false);
+        setActiveMicField(null);
+      });
       setActiveMicField(field);
       setIsListening(true);
       await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-      ExpoSpeechRecognitionModule.start({ lang: 'hi-IN', interimResults: false });
+      ExpoSpeechRecognitionModule.start({ lang: getVoiceLanguage(), interimResults: false });
     } catch (e) {
       console.warn('Voice input error:', e);
+      releaseVoiceSession(voiceSessionId);
       setActiveMicField(null);
       setIsListening(false);
     }
@@ -349,6 +415,8 @@ export default function EditParchiScreen(): React.ReactElement {
   // ── Save Handler ───────────────────────────────────────────────────────────
   const handleSave = async () => {
     if (!ticket || isSavingRef.current || isSaving) return;
+    isSavingRef.current = true;
+    try {
     const { farmer_code, name, fatherName, caneOwner, date, quantity } = form;
 
     const errors: { [key: string]: string } = {};
@@ -500,7 +568,14 @@ export default function EditParchiScreen(): React.ReactElement {
     setValidationErrors({});
 
     try {
-      const dup = await checkDuplicate(name.trim(), date.trim(), ticket.id, resolvedParchiFarmer.id);
+      const targetSeason = ticket.seasonId || resolvedSeason || season;
+      const dup = await checkDuplicate(
+        name.trim(),
+        date.trim(),
+        ticket.id,
+        resolvedParchiFarmer.id,
+        targetSeason
+      );
       if (dup) {
         setDuplicateNoticeText(`"${name.trim()}" की ${date.trim()} की पर्ची पहले से मौजूद है। क्या आप फिर भी इसे अपडेट करना चाहते हैं?`);
         setShowDuplicateModal(true);
@@ -509,6 +584,9 @@ export default function EditParchiScreen(): React.ReactElement {
       await applyUpdateTicket(resolvedParchiFarmer, selectedCaneOwnerFarmer);
     } catch (e: any) {
       Alert.alert('त्रुटि', e instanceof Error ? e.message : 'अपडेट नहीं हो सका।');
+    }
+    } finally {
+      isSavingRef.current = false;
     }
   };
 
@@ -568,20 +646,25 @@ export default function EditParchiScreen(): React.ReactElement {
           ? (loggedInUserFarmerId || undefined)
           : (overrideCaneOwnerFarmer?.id || selectedCaneOwnerFarmer?.id || ticket.caneOwnerFarmerId);
 
-      await updateTicket(ticket.id, {
-        farmer_code: farmer_code.trim(),
-        farmerId: parchiFid,
-        parchiFarmerId: parchiFid,
-        caneOwnerFarmerId: caneOwnerFid,
-        name: cleanName,
-        fatherName: fatherName.trim(),
-        caneOwner: cleanOwner,
-        date: date.trim(),
-        quantity: qtyNum,
-        comment: comment.trim(),
-      });
+      const targetSeason = ticket.seasonId || resolvedSeason || season;
+      await updateTicket(
+        ticket.id,
+        {
+          farmer_code: farmer_code.trim(),
+          farmerId: parchiFid,
+          parchiFarmerId: parchiFid,
+          caneOwnerFarmerId: caneOwnerFid,
+          name: cleanName,
+          fatherName: fatherName.trim(),
+          caneOwner: cleanOwner,
+          date: date.trim(),
+          quantity: qtyNum,
+          comment: comment.trim(),
+        },
+        targetSeason
+      );
 
-      enqueueSave(ticket.id, ticket.seasonId || season || '').catch(() => {});
+      enqueueSave(ticket.id, targetSeason || '').catch(() => {});
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       router.back();
     } catch (e: any) {
@@ -1165,7 +1248,12 @@ export default function EditParchiScreen(): React.ReactElement {
       </ScrollView>
 
       {/* Duplicate Modal */}
-      <Modal visible={showDuplicateModal} transparent animationType="fade">
+      <Modal
+        visible={showDuplicateModal}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setShowDuplicateModal(false)}
+      >
         <View style={styles.modalOverlay}>
           <View style={styles.modalContentCard}>
             <View style={styles.modalWarningIconCircle}>

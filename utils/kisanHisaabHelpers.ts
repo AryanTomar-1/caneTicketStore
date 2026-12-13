@@ -138,6 +138,8 @@ export const calculateKisanHisaab = ({
 
   const userCodeNorm = normalizeStr(profileCode);
   const userNameNorm = normalizeStr(profileName);
+  const userFatherNorm = normalizeStr(profile?.fatherName);
+  const userMobileDigits = (profile?.phone || '').replace(/\D/g, '').slice(-10);
 
   // 2. Index Central Directory farmers by UUID for O(1) resolution
   const farmersById = new Map<string, Farmer>();
@@ -145,24 +147,50 @@ export const calculateKisanHisaab = ({
     if (f.id) farmersById.set(f.id, f);
   });
 
-  // Resolve App Owner's Farmer UUID
+  // Resolve App Owner's Farmer UUID safely (UUID -> unique mobile -> name + father/code;
+  // NEVER identify a farmer using farmerCode alone, because shared codes exist)
   let userFarmerId = profileFarmerId;
   if (!userFarmerId && allFarmers.length > 0) {
-    let match = profileCode
-      ? allFarmers.find(
-          f =>
-            f.farmerCode &&
-            normalizeStr(f.farmerCode) === userCodeNorm
-        )
-      : undefined;
-    if (!match && profileName) {
-      match = allFarmers.find(
-        f =>
-          normalizeStr(f.name) === userNameNorm &&
-          (!profile?.fatherName ||
-            normalizeStr(f.fatherName) === normalizeStr(profile.fatherName))
-      );
+    let match: Farmer | undefined =
+      userMobileDigits.length === 10
+        ? allFarmers.find(
+            f => f.mobileNumber && f.mobileNumber.slice(-10) === userMobileDigits
+          )
+        : undefined;
+
+    if (!match && userNameNorm) {
+      const nameMatches = allFarmers.filter(f => {
+        if (normalizeStr(f.name) !== userNameNorm) return false;
+        if (userFatherNorm && f.fatherName && normalizeStr(f.fatherName) !== userFatherNorm) {
+          return false;
+        }
+        if (userCodeNorm && f.farmerCode && normalizeStr(f.farmerCode) !== userCodeNorm) {
+          return false;
+        }
+        return true;
+      });
+
+      if (nameMatches.length === 1) {
+        match = nameMatches[0];
+      } else if (nameMatches.length > 1) {
+        match =
+          (userFatherNorm && userCodeNorm
+            ? nameMatches.find(
+                f =>
+                  normalizeStr(f.fatherName) === userFatherNorm &&
+                  normalizeStr(f.farmerCode) === userCodeNorm
+              )
+            : undefined) ||
+          (userCodeNorm
+            ? nameMatches.find(f => normalizeStr(f.farmerCode) === userCodeNorm)
+            : undefined) ||
+          (userFatherNorm
+            ? nameMatches.find(f => normalizeStr(f.fatherName) === userFatherNorm)
+            : undefined) ||
+          nameMatches[0];
+      }
     }
+
     if (match) {
       userFarmerId = match.id;
     }
@@ -290,10 +318,15 @@ export const calculateKisanHisaab = ({
     const isMyParchiUuid = Boolean(
       userFarmerId && tParchiId && tParchiId === userFarmerId
     );
+    const tFatherNorm = normalizeStr(t.fatherName);
+    const fatherCompatible =
+      !userFatherNorm || !tFatherNorm || tFatherNorm === userFatherNorm;
     const isMyParchiLegacy = Boolean(
       !tParchiId &&
-        ((userCodeNorm && tCodeNorm === userCodeNorm) ||
-          (userNameNorm && tNameNorm === userNameNorm))
+        fatherCompatible &&
+        ((userNameNorm && tNameNorm === userNameNorm) ||
+          (!tNameNorm && userCodeNorm && tCodeNorm === userCodeNorm) ||
+          (!userNameNorm && userCodeNorm && tCodeNorm === userCodeNorm))
     );
     const isMyParchi = isMyParchiUuid || isMyParchiLegacy;
 
@@ -387,8 +420,9 @@ export const calculateKisanHisaab = ({
         };
       } else {
         // Legacy / unresolved historical ticket without parchiFarmerId
+        // Never key by farmerCode alone so shared-code legacy farmers remain distinct
         groupKey = tCodeNorm
-          ? `legacy:code:${tCodeNorm}`
+          ? `legacy:code:${tCodeNorm}:name:${tNameNorm || 'unknown'}`
           : `legacy:name:${tNameNorm || 'unknown'}`;
         initialDetails = {
           name: t.name || 'अज्ञात किसान',

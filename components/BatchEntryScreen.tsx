@@ -1,4 +1,4 @@
-import React, { useState, useRef, useCallback, useEffect, useMemo } from 'react';
+import React, { useState, useRef, useCallback, useEffect, useMemo, useId } from 'react';
 import {
   View,
   Text,
@@ -11,6 +11,7 @@ import {
   Platform,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { useIsFocused } from '@react-navigation/native';
 import * as Haptics from 'expo-haptics';
 import { ExpoSpeechRecognitionModule, useSpeechRecognitionEvent } from 'expo-speech-recognition';
 
@@ -20,13 +21,13 @@ import {
   checkDuplicate,
   saveBatchTickets,
   getFarmerProfile,
-  saveFarmerProfile,
 } from '../utils/storage';
 import {
   lookupFarmersForParchi,
   associateFarmerCode,
   getAllFarmers,
   validateFarmerForParchiSave,
+  ensureAppOwnerFarmerId,
 } from '../utils/farmerStorage';
 import {
   FarmerSelectionModal,
@@ -38,7 +39,11 @@ import {
 } from './FarmerDirectoryModal';
 import {
   VoiceMicButton,
-  isVoiceMicButtonActive,
+  getVoiceLanguage,
+  claimVoiceSession,
+  isVoiceSessionOwner,
+  releaseVoiceSession,
+  stopVoiceSession,
   parseVoiceDate,
   parseVoiceNumber,
 } from './VoiceMicButton';
@@ -122,12 +127,23 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
   const batchNameRef = useRef('');
   const ownerNameRef = useRef('');
 
-  selectedFarmerRef.current = selectedFarmer;
-  selectedOwnerRef.current = selectedCaneOwnerFarmer;
-  showBatchSuggestionsRef.current = showBatchNameSuggestions;
-  showOwnerSuggestionsRef.current = showOwnerNameSuggestions;
-  batchNameRef.current = farmerName;
-  ownerNameRef.current = ownerName;
+  const isSubmittingRef = useRef(false);
+
+  useEffect(() => {
+    selectedFarmerRef.current = selectedFarmer;
+    selectedOwnerRef.current = selectedCaneOwnerFarmer;
+    showBatchSuggestionsRef.current = showBatchNameSuggestions;
+    showOwnerSuggestionsRef.current = showOwnerNameSuggestions;
+    batchNameRef.current = farmerName;
+    ownerNameRef.current = ownerName;
+  }, [
+    selectedFarmer,
+    selectedCaneOwnerFarmer,
+    showBatchNameSuggestions,
+    showOwnerNameSuggestions,
+    farmerName,
+    ownerName,
+  ]);
 
   const markBatchTouchInside = () => {
     suppressBatchTouchRef.current = true;
@@ -202,22 +218,10 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
       .then(async profile => {
         if (profile.farmerId) {
           setLoggedInUserFarmerId(profile.farmerId);
-        } else {
-          try {
-            const allF = await getAllFarmers();
-            let found = profile.farmer_code
-              ? allF.find(f => f.farmerCode && f.farmerCode.toLowerCase() === profile.farmer_code.toLowerCase())
-              : null;
-            if (!found && profile.name) {
-              found = allF.find(f => f.name.toLowerCase() === profile.name.toLowerCase());
-            }
-            if (found) {
-              profile.farmerId = found.id;
-              await saveFarmerProfile(profile);
-              setLoggedInUserFarmerId(found.id);
-            }
-          } catch {
-            // ignore
+        } else if (profile.name?.trim()) {
+          const resolved = await ensureAppOwnerFarmerId(profile);
+          if (resolved.farmerId) {
+            setLoggedInUserFarmerId(resolved.farmerId);
           }
         }
       })
@@ -491,13 +495,39 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
   };
 
   // ── Voice Input Parsing for Batch Mode ─────────────────────────────────────
-  useSpeechRecognitionEvent('start', () => setIsVoiceListening(true));
+  const voiceSessionId = useId();
+  const isFocused = useIsFocused();
+
+  useEffect(() => {
+    if (!isFocused && isVoiceSessionOwner(voiceSessionId)) {
+      stopVoiceSession(voiceSessionId);
+      setIsVoiceListening(false);
+      setActiveVoiceTarget(null);
+    }
+  }, [isFocused, voiceSessionId]);
+
+  useEffect(() => {
+    return () => {
+      if (isVoiceSessionOwner(voiceSessionId)) {
+        stopVoiceSession(voiceSessionId);
+      } else {
+        releaseVoiceSession(voiceSessionId);
+      }
+    };
+  }, [voiceSessionId]);
+
+  useSpeechRecognitionEvent('start', () => {
+    if (!isFocused || !isVoiceSessionOwner(voiceSessionId)) return;
+    setIsVoiceListening(true);
+  });
   useSpeechRecognitionEvent('end', () => {
+    if (!isVoiceSessionOwner(voiceSessionId)) return;
+    releaseVoiceSession(voiceSessionId);
     setIsVoiceListening(false);
     setActiveVoiceTarget(null);
   });
   useSpeechRecognitionEvent('result', event => {
-    if (isVoiceMicButtonActive()) return;
+    if (!isFocused || !isVoiceSessionOwner(voiceSessionId)) return;
     const text = event.results[0]?.transcript ?? '';
     if (!text) return;
 
@@ -535,17 +565,18 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
     }
 
     // 2. Owner extraction
-    if (text.includes('मेरा') || text.includes('खुद')) {
+    const lowerText = text.toLowerCase();
+    if (text.includes('मेरा') || text.includes('खुद') || lowerText.includes('my') || lowerText.includes('self')) {
       setOwnerType('self');
       setOwnerName('');
-    } else if (text.includes('अन्य') || text.includes('दूसरे')) {
+    } else if (text.includes('अन्य') || text.includes('दूसरे') || lowerText.includes('other')) {
       setOwnerType('other');
     }
 
     // 3. Date extraction
-    if (text.includes('आज')) {
+    if (text.includes('आज') || lowerText.includes('today')) {
       setSlipDate(todayFormatted());
-    } else if (text.includes('कल')) {
+    } else if (text.includes('कल') || lowerText.includes('yesterday')) {
       setSlipDate(yesterdayFormatted());
     }
 
@@ -553,13 +584,15 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
     setTimeout(() => setVoiceToast(null), 3000);
   });
   useSpeechRecognitionEvent('error', () => {
+    if (!isVoiceSessionOwner(voiceSessionId)) return;
+    releaseVoiceSession(voiceSessionId);
     setIsVoiceListening(false);
     setActiveVoiceTarget(null);
   });
 
   const startVoiceForField = async (target: 'general' | 'name' | 'fatherName' | 'comment') => {
-    if (isVoiceListening && activeVoiceTarget === target) {
-      ExpoSpeechRecognitionModule.stop();
+    if (isVoiceSessionOwner(voiceSessionId) && isVoiceListening && activeVoiceTarget === target) {
+      stopVoiceSession(voiceSessionId);
       setIsVoiceListening(false);
       setActiveVoiceTarget(null);
       return;
@@ -573,12 +606,17 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
         );
         return;
       }
+      claimVoiceSession(voiceSessionId, () => {
+        setIsVoiceListening(false);
+        setActiveVoiceTarget(null);
+      });
       setActiveVoiceTarget(target);
       setIsVoiceListening(true);
       await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-      ExpoSpeechRecognitionModule.start({ lang: 'hi-IN', interimResults: true });
+      ExpoSpeechRecognitionModule.start({ lang: getVoiceLanguage(), interimResults: true });
     } catch (e) {
       console.warn('Voice recognition error:', e);
+      releaseVoiceSession(voiceSessionId);
       setIsVoiceListening(false);
       setActiveVoiceTarget(null);
     }
@@ -759,15 +797,17 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
 
   // ── Submit All Staged Slips ────────────────────────────────────────────────
   const handleSubmitAll = async () => {
-    if (isSubmitting) return;
-    const validBatchFarmer = await validateFarmer();
-    if (!validBatchFarmer) return;
-    if (stagedSlips.length === 0) {
-      Alert.alert('कोई पर्ची नहीं', 'पहले कम से कम एक पर्ची जोड़ें।');
-      return;
-    }
+    if (isSubmittingRef.current || isSubmitting) return;
+    isSubmittingRef.current = true;
+    try {
+      const validBatchFarmer = await validateFarmer();
+      if (!validBatchFarmer) return;
+      if (stagedSlips.length === 0) {
+        Alert.alert('कोई पर्ची नहीं', 'पहले कम से कम एक पर्ची जोड़ें।');
+        return;
+      }
 
-    setIsSubmitting(true);
+      setIsSubmitting(true);
     try {
       const fid = validBatchFarmer.id;
 
@@ -838,6 +878,9 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
     } finally {
       setIsSubmitting(false);
     }
+    } finally {
+      isSubmittingRef.current = false;
+    }
   };
 
   const totalQty = useMemo(
@@ -849,7 +892,9 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
     [stagedSlips, totalQty]
   );
 
-  const isFarmerSelected = Boolean(farmerCode.trim() && farmerName.trim() && !isFarmerSectionExpanded);
+  const isFarmerSelected = Boolean(
+    (selectedFarmer || farmerCode.trim()) && farmerName.trim() && !isFarmerSectionExpanded
+  );
 
   return (
     <ScrollView
@@ -919,8 +964,12 @@ export default function BatchEntryScreen({ onSaved }: BatchEntryProps) {
               <Text style={styles.verifiedFatherText}>पिता: {fatherName || '—'}</Text>
             </View>
             <View style={styles.sattaCodeBox}>
-              <Text style={styles.sattaCodeLabel}>सट्टा कोड</Text>
-              <Text style={styles.sattaCodeValue}>{farmerCode}</Text>
+              <Text style={styles.sattaCodeLabel}>
+                {farmerCode.trim() ? 'सट्टा कोड' : 'मोबाइल'}
+              </Text>
+              <Text style={styles.sattaCodeValue}>
+                {farmerCode.trim() || selectedFarmer?.mobileNumber || '—'}
+              </Text>
             </View>
           </View>
         ) : (

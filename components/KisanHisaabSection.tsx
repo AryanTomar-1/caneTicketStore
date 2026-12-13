@@ -6,7 +6,7 @@
 //  3. Overall Summary Card (कुल देना, कुल लेना, अंतिम हिसाब)
 //  4. Farmer-wise compact calculation cards directly on Home Screen
 
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useId, useEffect } from 'react';
 import {
   View,
   Text,
@@ -18,6 +18,7 @@ import {
   Alert,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { useIsFocused } from '@react-navigation/native';
 import { useRouter } from 'expo-router';
 import * as Haptics from 'expo-haptics';
 import { ExpoSpeechRecognitionModule, useSpeechRecognitionEvent } from 'expo-speech-recognition';
@@ -27,7 +28,14 @@ import { saveFarmerProfile } from '../utils/storage';
 import { getAllFarmers, ensureAppOwnerFarmerId } from '../utils/farmerStorage';
 import { sanitizeName, sanitizeFarmerCode } from '../utils/inputSanitizers';
 import { Shadows } from '../constants/theme';
-import { VoiceMicButton, isVoiceMicButtonActive } from './VoiceMicButton';
+import {
+  VoiceMicButton,
+  getVoiceLanguage,
+  claimVoiceSession,
+  isVoiceSessionOwner,
+  releaseVoiceSession,
+  stopVoiceSession,
+} from './VoiceMicButton';
 
 interface Props {
   seasonId: string;
@@ -58,16 +66,41 @@ export default function KisanHisaabSection({
   const [isSaving, setIsSaving] = useState<boolean>(false);
 
   // Voice speech-to-text state
+  const voiceSessionId = useId();
+  const isFocused = useIsFocused();
   const [isListening, setIsListening] = useState<boolean>(false);
   const [activeVoiceField, setActiveVoiceField] = useState<'name' | 'fatherName' | null>(null);
 
-  useSpeechRecognitionEvent('start', () => setIsListening(true));
+  useEffect(() => {
+    if (!isFocused && isVoiceSessionOwner(voiceSessionId)) {
+      stopVoiceSession(voiceSessionId);
+      setIsListening(false);
+      setActiveVoiceField(null);
+    }
+  }, [isFocused, voiceSessionId]);
+
+  useEffect(() => {
+    return () => {
+      if (isVoiceSessionOwner(voiceSessionId)) {
+        stopVoiceSession(voiceSessionId);
+      } else {
+        releaseVoiceSession(voiceSessionId);
+      }
+    };
+  }, [voiceSessionId]);
+
+  useSpeechRecognitionEvent('start', () => {
+    if (!isFocused || !isVoiceSessionOwner(voiceSessionId)) return;
+    setIsListening(true);
+  });
   useSpeechRecognitionEvent('end', () => {
+    if (!isVoiceSessionOwner(voiceSessionId)) return;
+    releaseVoiceSession(voiceSessionId);
     setIsListening(false);
     setActiveVoiceField(null);
   });
   useSpeechRecognitionEvent('result', event => {
-    if (isVoiceMicButtonActive()) return;
+    if (!isFocused || !isVoiceSessionOwner(voiceSessionId)) return;
     const text = event.results[0]?.transcript ?? '';
     if (!text) return;
     const sanitized = sanitizeName(text);
@@ -78,13 +111,15 @@ export default function KisanHisaabSection({
     }
   });
   useSpeechRecognitionEvent('error', () => {
+    if (!isVoiceSessionOwner(voiceSessionId)) return;
+    releaseVoiceSession(voiceSessionId);
     setIsListening(false);
     setActiveVoiceField(null);
   });
 
   const handleStartVoice = async (field: 'name' | 'fatherName') => {
-    if (isListening && activeVoiceField === field) {
-      ExpoSpeechRecognitionModule.stop();
+    if (isVoiceSessionOwner(voiceSessionId) && isListening && activeVoiceField === field) {
+      stopVoiceSession(voiceSessionId);
       setIsListening(false);
       setActiveVoiceField(null);
       return;
@@ -96,12 +131,17 @@ export default function KisanHisaabSection({
         Alert.alert('अनुमति आवश्यक', 'माइक उपयोग करने के लिए माइक्रोफ़ोन अनुमति दें।');
         return;
       }
+      claimVoiceSession(voiceSessionId, () => {
+        setIsListening(false);
+        setActiveVoiceField(null);
+      });
       setActiveVoiceField(field);
       setIsListening(true);
       await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-      ExpoSpeechRecognitionModule.start({ lang: 'hi-IN', interimResults: true });
+      ExpoSpeechRecognitionModule.start({ lang: getVoiceLanguage(), interimResults: true });
     } catch (e) {
       console.warn('Voice error:', e);
+      releaseVoiceSession(voiceSessionId);
       setIsListening(false);
       setActiveVoiceField(null);
     }
@@ -132,13 +172,16 @@ export default function KisanHisaabSection({
 
     try {
       setIsSaving(true);
-      await saveFarmerProfile({
+      const updatedProfile: FarmerProfile = {
+        ...(profile || {}),
         name: trimmedName,
         fatherName: inputFatherName.trim(),
         farmer_code: trimmedCode,
         society: profile?.society,
         phone: profile?.phone,
-      });
+      };
+      await saveFarmerProfile(updatedProfile);
+      await ensureAppOwnerFarmerId(updatedProfile);
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       setShowProfileModal(false);
       onProfileUpdated?.();

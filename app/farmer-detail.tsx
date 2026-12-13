@@ -50,6 +50,7 @@ import {
   validateMobileUniqueness,
   validateCodeOrMobileRequirement,
   formatMobileDisplay,
+  resolveOptionalFieldUpdate,
   FarmerMergeConflictError,
   DuplicateMobileError,
 } from '../utils/farmerStorage';
@@ -306,9 +307,9 @@ export default function FarmerDetailScreen(): React.ReactElement {
           farmer.id,
           {
             fatherName: cleanFather,
-            farmerCode: cleanCode || undefined,
-            mobileNumber: normalizedMobile,
-            village: cleanVillage || undefined,
+            farmerCode: resolveOptionalFieldUpdate(cleanCode, farmer.farmerCode),
+            mobileNumber: resolveOptionalFieldUpdate(normalizedMobile, farmer.mobileNumber),
+            village: resolveOptionalFieldUpdate(cleanVillage, farmer.village),
           },
           { confirmCodeChange: true }
         );
@@ -1152,7 +1153,7 @@ export default function FarmerDetailScreen(): React.ReactElement {
               </View>
               {verifyExistingCodeFarmers.length > 0 && (
                 <Text style={{ fontSize: 11.5, color: '#B45309', marginTop: 4, fontWeight: '600' }}>
-                  कोड #{verifyCode.trim()} पहले से "{verifyExistingCodeFarmers[0].name}" के नाम दर्ज है — मोबाइल नंबर अनिवार्य है।
+                  कोड #{verifyCode.trim()} पहले से &ldquo;{verifyExistingCodeFarmers[0].name}&rdquo; के नाम दर्ज है — मोबाइल नंबर अनिवार्य है।
                 </Text>
               )}
               {Boolean(verifyErrors.farmerCode) && (

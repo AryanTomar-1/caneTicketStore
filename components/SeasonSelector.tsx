@@ -7,11 +7,20 @@ import {
   StyleSheet,
   ScrollView,
   ActivityIndicator,
+  Alert,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useSeason } from '../context/SeasonContext';
-import { getAllSeasons, getCurrentSeasonId } from '../utils/season';
-import { getSeasonStats } from '../utils/storage';
+import { useBackup } from '../context/BackupContext';
+import {
+  getAllSeasons,
+  getCurrentSeasonId,
+  getArchivedSeasonsWithData,
+  isArchivedSeason,
+} from '../utils/season';
+import { getSeasonStats, deleteArchivedSeason } from '../utils/storage';
+import { mergeDeletedIds, addToSyncQueue } from '../backup/BackupStorage';
+import { scheduleDebouncedSync, isOnline } from '../backup/SyncManager';
 import { Season } from '../types';
 
 interface Props {
@@ -34,10 +43,14 @@ export default function SeasonSelector({
     resetSeason,
   } = useSeason();
 
+  const { settings } = useBackup();
+
   const currentSeasonId = getCurrentSeasonId();
   const seasons = getAllSeasons();
 
   const [showModal, setShowModal] = useState(false);
+  const [archivedSeasons, setArchivedSeasons] = useState<Season[]>([]);
+  const [showMore, setShowMore] = useState(false);
   const [stats, setStats] = useState<Record<string, { totalTickets: number; totalQuantity: number }>>({});
   const [isLoading, setIsLoading] = useState(false);
 
@@ -47,8 +60,12 @@ export default function SeasonSelector({
     setIsLoading(true);
     setShowModal(true);
     try {
+      const archived = await getArchivedSeasonsWithData();
+      setArchivedSeasons(archived);
+      setShowMore(isArchivedSeason(displayId) && archived.length > 0);
+
       const statsMap: Record<string, { totalTickets: number; totalQuantity: number }> = {};
-      for (const s of seasons) {
+      for (const s of [...seasons, ...archived]) {
         statsMap[s.id] = await getSeasonStats(s.id);
       }
       setStats(statsMap);
@@ -57,6 +74,54 @@ export default function SeasonSelector({
     } finally {
       setIsLoading(false);
     }
+  };
+
+  const confirmDeleteArchivedSeason = (seasonId: string) => {
+    const seasonStat = stats[seasonId];
+    const countText = seasonStat
+      ? `${seasonStat.totalTickets} पर्चियां (${seasonStat.totalQuantity.toFixed(1)} क्विंटल)`
+      : 'डेटा';
+
+    Alert.alert(
+      `सत्र ${seasonId} हटाएं?`,
+      `सत्र ${seasonId} में ${countText} दर्ज हैं। हटाने पर यह सत्र फोन और Google Drive बैकअप दोनों से हमेशा के लिए हट जाएगा। क्या आप जारी रखना चाहते हैं?`,
+      [
+        { text: 'रद्द करें', style: 'cancel' },
+        {
+          text: 'हटाएं (Delete)',
+          style: 'destructive',
+          onPress: async () => {
+            try {
+              const { deletedTicketIds } = await deleteArchivedSeason(seasonId);
+              if (deletedTicketIds.length > 0) {
+                await mergeDeletedIds(deletedTicketIds);
+              }
+              if (settings.enabled) {
+                await addToSyncQueue({
+                  id: `season_delete_${seasonId}`,
+                  seasonId,
+                  operation: 'delete',
+                });
+                const online = await isOnline();
+                if (online) {
+                  scheduleDebouncedSync();
+                }
+              }
+              if (selectedSeason === seasonId) {
+                await resetSeason();
+              }
+              setArchivedSeasons(prev => {
+                const next = prev.filter(item => item.id !== seasonId);
+                if (next.length === 0) setShowMore(false);
+                return next;
+              });
+            } catch (e: any) {
+              Alert.alert('त्रुटि', e instanceof Error ? e.message : 'सत्र हटाने में समस्या हुई।');
+            }
+          },
+        },
+      ]
+    );
   };
 
   const handleSelect = async (seasonId: string) => {
@@ -198,6 +263,90 @@ export default function SeasonSelector({
                     </TouchableOpacity>
                   );
                 })}
+
+                {archivedSeasons.length > 0 && (
+                  <View style={styles.archiveSection}>
+                    <TouchableOpacity
+                      style={styles.viewMoreBtn}
+                      onPress={() => setShowMore(prev => !prev)}
+                      activeOpacity={0.8}
+                    >
+                      <Text style={styles.viewMoreBtnText}>
+                        {showMore
+                          ? 'कम दिखाएं (Show Less)'
+                          : `और पुराने सत्र देखें (View More • ${archivedSeasons.length})`}
+                      </Text>
+                      <Ionicons
+                        name={showMore ? 'chevron-up' : 'chevron-down'}
+                        size={16}
+                        color="#15803D"
+                      />
+                    </TouchableOpacity>
+
+                    {showMore &&
+                      archivedSeasons.map(s => {
+                        const isSelected = s.id === displayId;
+                        const seasonStats = stats[s.id];
+
+                        return (
+                          <View
+                            key={s.id}
+                            style={[
+                              styles.seasonCard,
+                              styles.archivedSeasonCard,
+                              isSelected && styles.seasonCardSelected,
+                            ]}
+                          >
+                            <TouchableOpacity
+                              style={styles.archivedSelectArea}
+                              onPress={() => handleSelect(s.id)}
+                              activeOpacity={0.8}
+                            >
+                              <View style={styles.seasonCardLeft}>
+                                <View style={[styles.radioCircle, isSelected && styles.radioCircleSelected]}>
+                                  {isSelected && <View style={styles.radioDot} />}
+                                </View>
+                                <View style={{ flex: 1 }}>
+                                  <View style={styles.seasonTitleRow}>
+                                    <Text style={[styles.seasonIdText, isSelected && styles.seasonIdTextSelected]}>
+                                      सत्र {s.id}
+                                    </Text>
+                                    <View style={styles.archiveBadge}>
+                                      <Text style={styles.archiveBadgeText}>पुराना सत्र</Text>
+                                    </View>
+                                  </View>
+                                  <Text style={styles.seasonRangeText}>
+                                    अक्टूबर {s.startYear} – सितंबर {s.endYear}
+                                  </Text>
+                                </View>
+                              </View>
+
+                              <View style={styles.seasonCardRight}>
+                                {(seasonStats?.totalTickets ?? 0) > 0 ? (
+                                  <View style={styles.statsBadge}>
+                                    <Text style={styles.statLine}>
+                                      {seasonStats?.totalTickets} पर्चियां • {seasonStats?.totalQuantity.toFixed(1)} Q
+                                    </Text>
+                                  </View>
+                                ) : (
+                                  <Text style={styles.noDataText}>कोई पर्ची नहीं</Text>
+                                )}
+                              </View>
+                            </TouchableOpacity>
+
+                            <TouchableOpacity
+                              style={styles.deleteSeasonBtn}
+                              onPress={() => confirmDeleteArchivedSeason(s.id)}
+                              activeOpacity={0.75}
+                              accessibilityLabel={`Delete season ${s.id}`}
+                            >
+                              <Ionicons name="trash-outline" size={18} color="#DC2626" />
+                            </TouchableOpacity>
+                          </View>
+                        );
+                      })}
+                  </View>
+                )}
               </ScrollView>
             )}
 
@@ -456,5 +605,53 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
     fontSize: 14,
     fontWeight: '800',
+  },
+  archiveSection: {
+    marginTop: 6,
+    gap: 8,
+  },
+  viewMoreBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 10,
+    borderRadius: 12,
+    backgroundColor: '#F0FDF4',
+    borderWidth: 1,
+    borderColor: '#BBF7D0',
+  },
+  viewMoreBtnText: {
+    color: '#15803D',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  archivedSeasonCard: {
+    paddingRight: 8,
+  },
+  archivedSelectArea: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  archiveBadge: {
+    backgroundColor: '#FEF3C7',
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 8,
+  },
+  archiveBadgeText: {
+    color: '#92400E',
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  deleteSeasonBtn: {
+    marginLeft: 8,
+    padding: 8,
+    borderRadius: 10,
+    backgroundColor: '#FEF2F2',
+    borderWidth: 1,
+    borderColor: '#FECACA',
   },
 });

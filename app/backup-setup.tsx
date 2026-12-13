@@ -31,6 +31,7 @@ import {
   getFriendlyBackupErrorMessage,
 } from '../backup/BackupService';
 import { isOnline } from '../backup/SyncManager';
+import { getTokens } from '../backup/BackupStorage';
 import { DriveBackupPayload, DriveMetadata } from '../backup/BackupTypes';
 import { formatDateTime } from '../utils/storage';
 import { speakIfEnabled } from '../utils/audioGuide';
@@ -50,6 +51,8 @@ type SetupStep =
   | 'error';
 
 interface ExistingBackupInfo {
+  googleEmail?: string;
+  googleAccountId?: string;
   driveFileId: string;
   driveMetadataFileId: string;
   driveFolderId: string;
@@ -78,7 +81,7 @@ export default function BackupSetupScreen({
 }: Props): React.ReactElement {
   const insets = useSafeAreaInsets();
   const router = useRouter();
-  const { skipSetup, completeSetup } = useBackup();
+  const { settings, skipSetup, completeSetup } = useBackup();
   const { selectedSeason } = useSeason();
 
   const handleDone = useCallback(() => {
@@ -216,6 +219,18 @@ export default function BackupSetupScreen({
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [email]);
 
+  const resolveAuthenticatedIdentity = async (tokens?: { email?: string; sub?: string }) => {
+    const storedTokens = !tokens?.email || !tokens?.sub ? await getTokens() : null;
+    const resolvedEmail =
+      tokens?.email?.trim() ||
+      storedTokens?.email?.trim() ||
+      settings.googleEmail?.trim() ||
+      email.trim();
+    const resolvedAccountId =
+      tokens?.sub || storedTokens?.sub || settings.googleAccountId;
+    return { resolvedEmail, resolvedAccountId };
+  };
+
   const continueWithTokens = async (tokens: any) => {
     // Step 3: Check for existing backup in Drive
     setStep('checking_drive');
@@ -223,9 +238,12 @@ export default function BackupSetupScreen({
 
     try {
       const driveInfo = await initializeBackup();
+      const { resolvedEmail, resolvedAccountId } = await resolveAuthenticatedIdentity(tokens);
 
       if (driveInfo.existingBackupFound && driveInfo.existingPayload) {
         setExistingInfo({
+          googleEmail: resolvedEmail,
+          googleAccountId: resolvedAccountId,
           driveFileId: driveInfo.driveFileId,
           driveMetadataFileId: driveInfo.driveMetadataFileId,
           driveFolderId: driveInfo.driveFolderId,
@@ -248,9 +266,10 @@ export default function BackupSetupScreen({
     setStatusMessage('सुरक्षित बैकअप फ़ोल्डर तैयार किया जा रहा है...');
 
     try {
+      const { resolvedEmail, resolvedAccountId } = await resolveAuthenticatedIdentity(tokens);
       await completeSetup({
-        googleEmail: tokens.email || email.trim(),
-        googleAccountId: tokens.sub,
+        googleEmail: resolvedEmail,
+        googleAccountId: resolvedAccountId,
         driveFileId: driveInfo.driveFileId,
         driveMetadataFileId: driveInfo.driveMetadataFileId,
         driveFolderId: driveInfo.driveFolderId,
@@ -274,8 +293,13 @@ export default function BackupSetupScreen({
     setStatusMessage('Google Drive से डेटा वापस लाया जा रहा है...');
     try {
       await restoreFromDrive(existingInfo.driveFileId, 'merge');
+      const { resolvedEmail, resolvedAccountId } = await resolveAuthenticatedIdentity({
+        email: existingInfo.googleEmail,
+        sub: existingInfo.googleAccountId,
+      });
       await completeSetup({
-        googleEmail: existingInfo.payload?.seasons[0] ? email.trim() : email.trim(),
+        googleEmail: resolvedEmail,
+        googleAccountId: resolvedAccountId,
         driveFileId: existingInfo.driveFileId,
         driveMetadataFileId: existingInfo.driveMetadataFileId,
         driveFolderId: existingInfo.driveFolderId,
@@ -297,8 +321,13 @@ export default function BackupSetupScreen({
     setStep('creating');
     setStatusMessage('बैकअप सक्रिय किया जा रहा है...');
     try {
+      const { resolvedEmail, resolvedAccountId } = await resolveAuthenticatedIdentity({
+        email: existingInfo.googleEmail,
+        sub: existingInfo.googleAccountId,
+      });
       await completeSetup({
-        googleEmail: email.trim(),
+        googleEmail: resolvedEmail,
+        googleAccountId: resolvedAccountId,
         driveFileId: existingInfo.driveFileId,
         driveMetadataFileId: existingInfo.driveMetadataFileId,
         driveFolderId: existingInfo.driveFolderId,

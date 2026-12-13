@@ -31,11 +31,51 @@ import {
   FarmerProfile,
 } from '../types';
 import { sanitizeFarmerCode, sanitizeName } from './inputSanitizers';
+import { matchesSearchQuery } from './transliterate';
 import { getAllSeasons } from './season';
 
 // ─── Storage Key ─────────────────────────────────────────────────────────────
 
 export const FARMERS_MASTER_KEY = '@cane_farmers_master';
+
+// ─── In-Memory Cache & Indexes (PERF-01) ─────────────────────────────────────
+// Keyed by exact raw JSON string from AsyncStorage so any external storage
+// write or test reset automatically invalidates the cache without stale reads.
+let _lastRawFarmersJson: string | null | undefined = undefined;
+let _farmersCache: Farmer[] | null = null;
+let _farmersById: Map<string, Farmer> = new Map();
+let _farmersByCode: Map<string, Farmer[]> = new Map();
+
+const buildFarmerIndexes = (farmers: Farmer[]): void => {
+  const byId = new Map<string, Farmer>();
+  const byCode = new Map<string, Farmer[]>();
+  for (const f of farmers) {
+    byId.set(f.id, f);
+    if (f.farmerCode) {
+      const codeKey = sanitizeFarmerCode(f.farmerCode).trim().toLowerCase();
+      if (codeKey) {
+        const list = byCode.get(codeKey);
+        if (list) {
+          list.push(f);
+        } else {
+          byCode.set(codeKey, [f]);
+        }
+      }
+    }
+  }
+  _farmersById = byId;
+  _farmersByCode = byCode;
+};
+
+/**
+ * Clears the in-memory farmer directory cache and indexes.
+ */
+export const invalidateFarmersCache = (): void => {
+  _lastRawFarmersJson = undefined;
+  _farmersCache = null;
+  _farmersById = new Map();
+  _farmersByCode = new Map();
+};
 
 // ─── Error Classes ───────────────────────────────────────────────────────────
 
@@ -221,36 +261,36 @@ export const sanitizeVillage = (val?: string | null): string => {
   return val.replace(/[^a-zA-Z\u0900-\u097F0-9\s,\.-]/g, '').trim().slice(0, 80);
 };
 
+/**
+ * Resolves an optional field value for `updateFarmer`:
+ * - Non-empty `nextValue` -> trimmed value
+ * - Empty `nextValue` when `previousValue` existed -> `''` (explicitly clear)
+ * - Empty `nextValue` when `previousValue` was absent -> `undefined` (omitted / no-op)
+ */
+export const resolveOptionalFieldUpdate = (
+  nextValue?: string | null,
+  previousValue?: string | null
+): string | undefined => {
+  const next = nextValue ? nextValue.trim() : '';
+  if (next) return next;
+  const prev = previousValue ? previousValue.trim() : '';
+  return prev ? '' : undefined;
+};
+
 // ─── Concurrency Lock for Atomic Writes ───────────────────────────────────────
 
-let _writeLock: Promise<any> = Promise.resolve();
-let _lockDepth = 0;
+let _writeLock: Promise<void> = Promise.resolve();
 
-const withWriteLock = async <T>(fn: () => Promise<T>): Promise<T> => {
-  if (_lockDepth > 0) {
-    return fn();
-  }
-  const next = _writeLock.then(
-    async () => {
-      _lockDepth++;
-      try {
-        return await fn();
-      } finally {
-        _lockDepth--;
-      }
-    },
-    async () => {
-      _lockDepth++;
-      try {
-        return await fn();
-      } finally {
-        _lockDepth--;
-      }
-    }
-  );
+/**
+ * Serializes top-level storage mutations in strict FIFO order.
+ * Nested callers that already hold the lock must use `*Unlocked` helpers
+ * instead of re-entering `withWriteLock`.
+ */
+const withWriteLock = <T>(fn: () => Promise<T>): Promise<T> => {
+  const next = _writeLock.then(fn, fn);
   _writeLock = next.then(
-    () => {},
-    () => {}
+    () => undefined,
+    () => undefined
   );
   return next;
 };
@@ -312,9 +352,46 @@ export const reconcileFarmerIdentityStatuses = async (): Promise<number> => {
     const farmers = await getAllFarmers();
     if (farmers.length === 0) return 0;
 
+    // Build O(N) count of mobile-less farmers per normalized farmerCode so
+    // status reconciliation runs in O(N) instead of O(N^2).
+    const mobilelessCountByCode = new Map<string, number>();
+    for (const f of farmers) {
+      if (!f.farmerCode) continue;
+      const codeKey = sanitizeFarmerCode(f.farmerCode).trim().toLowerCase();
+      if (!codeKey) continue;
+      const hasMobile = Boolean(
+        normalizeIndianMobile(f.mobileNumber) || (f.mobileNumber || '').trim()
+      );
+      if (!hasMobile) {
+        mobilelessCountByCode.set(codeKey, (mobilelessCountByCode.get(codeKey) || 0) + 1);
+      }
+    }
+
     let updatedCount = 0;
     const updated = farmers.map(f => {
-      const nextStatus = computeFarmerIdentityStatus(f, farmers);
+      const hasName = Boolean(sanitizeName(f.name || '').trim());
+      let nextStatus: FarmerIdentityStatus;
+      if (!hasName) {
+        nextStatus = 'provisional';
+      } else {
+        const hasFather = Boolean(sanitizeName(f.fatherName || '').trim());
+        const cleanCode = sanitizeFarmerCode(f.farmerCode || '').trim().toLowerCase();
+        const hasCode = Boolean(cleanCode);
+        const hasMobile = Boolean(
+          normalizeIndianMobile(f.mobileNumber) || (f.mobileNumber || '').trim()
+        );
+        const totalMobilelessWithCode = hasCode ? (mobilelessCountByCode.get(cleanCode) || 0) : 0;
+        const hasOtherMobileless = hasCode && (totalMobilelessWithCode - (!hasMobile ? 1 : 0)) > 0;
+
+        if (hasFather && (hasMobile || (hasCode && !hasOtherMobileless))) {
+          nextStatus = 'verified';
+        } else if (hasFather || hasMobile || hasCode) {
+          nextStatus = 'incomplete';
+        } else {
+          nextStatus = 'provisional';
+        }
+      }
+
       if (f.identityStatus !== nextStatus) {
         updatedCount++;
         return { ...f, identityStatus: nextStatus };
@@ -336,9 +413,22 @@ export const reconcileFarmerIdentityStatuses = async (): Promise<number> => {
 export const getAllFarmers = async (): Promise<Farmer[]> => {
   try {
     const raw = await AsyncStorage.getItem(FARMERS_MASTER_KEY);
-    if (!raw) return [];
+    if (raw === _lastRawFarmersJson && _farmersCache !== null) {
+      return [..._farmersCache];
+    }
+    if (!raw) {
+      _lastRawFarmersJson = raw;
+      _farmersCache = [];
+      _farmersById = new Map();
+      _farmersByCode = new Map();
+      return [];
+    }
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    const list: Farmer[] = Array.isArray(parsed) ? parsed : [];
+    _lastRawFarmersJson = raw;
+    _farmersCache = list;
+    buildFarmerIndexes(list);
+    return [...list];
   } catch {
     return [];
   }
@@ -349,7 +439,11 @@ export const getAllFarmers = async (): Promise<Farmer[]> => {
  * Internal helper wrapped in concurrency lock.
  */
 const persistFarmers = async (farmers: Farmer[]): Promise<void> => {
-  await AsyncStorage.setItem(FARMERS_MASTER_KEY, JSON.stringify(farmers));
+  const json = JSON.stringify(farmers);
+  await AsyncStorage.setItem(FARMERS_MASTER_KEY, json);
+  _lastRawFarmersJson = json;
+  _farmersCache = [...farmers];
+  buildFarmerIndexes(_farmersCache);
 };
 
 /**
@@ -358,8 +452,8 @@ const persistFarmers = async (farmers: Farmer[]): Promise<void> => {
  */
 export const getFarmerById = async (id: string): Promise<Farmer | null> => {
   if (!id) return null;
-  const farmers = await getAllFarmers();
-  return farmers.find(f => f.id === id) || null;
+  await getAllFarmers();
+  return _farmersById.get(id) || null;
 };
 
 /**
@@ -475,13 +569,12 @@ export const lookupFarmersForParchi = async (criteria: {
   const matchedSet = new Map<string, Farmer>();
   const codeMatchedFarmers: Farmer[] = [];
 
-  // 1. All farmers already associated with the entered code
+  // 1. All farmers already associated with the entered code (O(1) via index)
   if (cleanCode) {
-    for (const f of allFarmers) {
-      if (f.farmerCode && sanitizeFarmerCode(f.farmerCode).trim().toLowerCase() === cleanCode) {
-        matchedSet.set(f.id, f);
-        codeMatchedFarmers.push(f);
-      }
+    const indexedMatches = _farmersByCode.get(cleanCode) || [];
+    for (const f of indexedMatches) {
+      matchedSet.set(f.id, f);
+      codeMatchedFarmers.push(f);
     }
   }
 
@@ -537,10 +630,16 @@ export const filterSimilarFarmers = (farmers: Farmer[], query: string): Farmer[]
       scored.push({ farmer: f, score: 80 });
     } else if (areFarmerNamesSimilar(f.name, query)) {
       scored.push({ farmer: f, score: 70 });
+    } else if (matchesSearchQuery(f.name, query)) {
+      scored.push({ farmer: f, score: 65 });
     } else if (fFatherNorm && fFatherNorm.includes(qNorm)) {
       scored.push({ farmer: f, score: 50 });
+    } else if (matchesSearchQuery(f.fatherName, query)) {
+      scored.push({ farmer: f, score: 45 });
     } else if (fCodeNorm && fCodeNorm.includes(qNorm)) {
       scored.push({ farmer: f, score: 40 });
+    } else if (matchesSearchQuery(f.farmerCode, query)) {
+      scored.push({ farmer: f, score: 35 });
     }
   }
 
@@ -849,108 +948,117 @@ export interface CreateFarmerOptions {
  * Throws `DuplicateMobileError` if the mobile number is already taken.
  * Throws `FarmerValidationError` if required fields are missing or invalid.
  */
+/**
+ * Unlocked implementation of farmer creation.
+ * Caller MUST already hold `withWriteLock`.
+ */
+const createFarmerUnlocked = async (
+  input: CreateFarmerInput | CreateHistoricalFarmerInput,
+  options: CreateFarmerOptions = {}
+): Promise<Farmer> => {
+  const isHistorical = Boolean(options.isHistorical);
+
+  // 1. Sanitize Inputs
+  const cleanName = sanitizeName(input.name || '').trim();
+  const cleanFather = input.fatherName ? sanitizeName(input.fatherName).trim() : '';
+  const cleanVillage = input.village ? sanitizeVillage(input.village) : undefined;
+  const cleanCode = input.farmerCode ? sanitizeFarmerCode(input.farmerCode).trim() : undefined;
+  const cleanSociety = input.society ? input.society.trim().slice(0, 80) : undefined;
+
+  // 2. Validate Name (always required)
+  if (!cleanName) {
+    throw new FarmerValidationError('name', 'किसान का नाम आवश्यक है।');
+  }
+
+  let normalizedMobile: string | undefined = undefined;
+
+  if (!isHistorical) {
+    // 3. New Registration validations:
+    //    - fatherName is required
+    //    - Either farmerCode OR mobileNumber is mandatory
+    //    - If farmerCode already exists on another farmer, mobileNumber is mandatory
+    if (!cleanFather) {
+      throw new FarmerValidationError('fatherName', 'पिता का नाम आवश्यक है।');
+    }
+
+    const codeOrMobileRes = await validateCodeOrMobileRequirement(cleanCode, input.mobileNumber);
+    if (!codeOrMobileRes.valid) {
+      throw new FarmerValidationError(
+        codeOrMobileRes.field || 'mobileNumber',
+        codeOrMobileRes.error || 'किसान कोड या मोबाइल नंबर आवश्यक है।'
+      );
+    }
+
+    if (input.mobileNumber && input.mobileNumber.trim()) {
+      const mobileRes = await validateMobileUniqueness(input.mobileNumber);
+      if (!mobileRes.isUnique) {
+        if (mobileRes.existingFarmer && mobileRes.normalizedMobile) {
+          throw new DuplicateMobileError(mobileRes.existingFarmer, mobileRes.normalizedMobile);
+        }
+        throw new FarmerValidationError(
+          'mobileNumber',
+          mobileRes.error || 'अमान्य मोबाइल नंबर दर्ज किया गया है।'
+        );
+      }
+      normalizedMobile = mobileRes.normalizedMobile || undefined;
+    }
+  } else {
+    // 4. Historical record: mobile is optional, but if provided must be unique
+    if (input.mobileNumber && input.mobileNumber.trim()) {
+      const mobileRes = await validateMobileUniqueness(input.mobileNumber);
+      if (!mobileRes.isUnique && mobileRes.existingFarmer && mobileRes.normalizedMobile) {
+        throw new DuplicateMobileError(mobileRes.existingFarmer, mobileRes.normalizedMobile);
+      }
+      normalizedMobile = mobileRes.normalizedMobile || undefined;
+    }
+  }
+
+  // 5. Load existing farmers & Determine Identity Status
+  const farmers = await getAllFarmers();
+  const candidateId = (input as CreateHistoricalFarmerInput).id || generateFarmerId();
+  const now = new Date().toISOString();
+  const newFarmer: Farmer = {
+    id: candidateId,
+    name: cleanName,
+    fatherName: cleanFather || undefined,
+    mobileNumber: normalizedMobile,
+    village: cleanVillage || undefined,
+    farmerCode: cleanCode || undefined,
+    society: cleanSociety || undefined,
+    identityStatus:
+      input.identityStatus ||
+      computeFarmerIdentityStatus(
+        {
+          id: candidateId,
+          name: cleanName,
+          fatherName: cleanFather || undefined,
+          mobileNumber: normalizedMobile,
+          farmerCode: cleanCode || undefined,
+        },
+        farmers
+      ),
+    createdAt: (input as CreateHistoricalFarmerInput).createdAt || now,
+    updatedAt: (input as CreateHistoricalFarmerInput).updatedAt || now,
+  };
+
+  // 6. Persist
+  // In case of an ID collision (rare), update existing
+  const existingIdx = farmers.findIndex(f => f.id === newFarmer.id);
+  if (existingIdx >= 0) {
+    farmers[existingIdx] = newFarmer;
+  } else {
+    farmers.unshift(newFarmer);
+  }
+
+  await persistFarmers(farmers);
+  return newFarmer;
+};
+
 export const createFarmer = async (
   input: CreateFarmerInput | CreateHistoricalFarmerInput,
   options: CreateFarmerOptions = {}
 ): Promise<Farmer> => {
-  return withWriteLock(async () => {
-    const isHistorical = Boolean(options.isHistorical);
-
-    // 1. Sanitize Inputs
-    const cleanName = sanitizeName(input.name || '').trim();
-    const cleanFather = input.fatherName ? sanitizeName(input.fatherName).trim() : '';
-    const cleanVillage = input.village ? sanitizeVillage(input.village) : undefined;
-    const cleanCode = input.farmerCode ? sanitizeFarmerCode(input.farmerCode).trim() : undefined;
-    const cleanSociety = input.society ? input.society.trim().slice(0, 80) : undefined;
-
-    // 2. Validate Name (always required)
-    if (!cleanName) {
-      throw new FarmerValidationError('name', 'किसान का नाम आवश्यक है।');
-    }
-
-    let normalizedMobile: string | undefined = undefined;
-
-    if (!isHistorical) {
-      // 3. New Registration validations:
-      //    - fatherName is required
-      //    - Either farmerCode OR mobileNumber is mandatory
-      //    - If farmerCode already exists on another farmer, mobileNumber is mandatory
-      if (!cleanFather) {
-        throw new FarmerValidationError('fatherName', 'पिता का नाम आवश्यक है।');
-      }
-
-      const codeOrMobileRes = await validateCodeOrMobileRequirement(cleanCode, input.mobileNumber);
-      if (!codeOrMobileRes.valid) {
-        throw new FarmerValidationError(
-          codeOrMobileRes.field || 'mobileNumber',
-          codeOrMobileRes.error || 'किसान कोड या मोबाइल नंबर आवश्यक है।'
-        );
-      }
-
-      if (input.mobileNumber && input.mobileNumber.trim()) {
-        const mobileRes = await validateMobileUniqueness(input.mobileNumber);
-        if (!mobileRes.isUnique) {
-          if (mobileRes.existingFarmer && mobileRes.normalizedMobile) {
-            throw new DuplicateMobileError(mobileRes.existingFarmer, mobileRes.normalizedMobile);
-          }
-          throw new FarmerValidationError(
-            'mobileNumber',
-            mobileRes.error || 'अमान्य मोबाइल नंबर दर्ज किया गया है।'
-          );
-        }
-        normalizedMobile = mobileRes.normalizedMobile || undefined;
-      }
-    } else {
-      // 4. Historical record: mobile is optional, but if provided must be unique
-      if (input.mobileNumber && input.mobileNumber.trim()) {
-        const mobileRes = await validateMobileUniqueness(input.mobileNumber);
-        if (!mobileRes.isUnique && mobileRes.existingFarmer && mobileRes.normalizedMobile) {
-          throw new DuplicateMobileError(mobileRes.existingFarmer, mobileRes.normalizedMobile);
-        }
-        normalizedMobile = mobileRes.normalizedMobile || undefined;
-      }
-    }
-
-    // 5. Load existing farmers & Determine Identity Status
-    const farmers = await getAllFarmers();
-    const candidateId = (input as CreateHistoricalFarmerInput).id || generateFarmerId();
-    const now = new Date().toISOString();
-    const newFarmer: Farmer = {
-      id: candidateId,
-      name: cleanName,
-      fatherName: cleanFather || undefined,
-      mobileNumber: normalizedMobile,
-      village: cleanVillage || undefined,
-      farmerCode: cleanCode || undefined,
-      society: cleanSociety || undefined,
-      identityStatus:
-        input.identityStatus ||
-        computeFarmerIdentityStatus(
-          {
-            id: candidateId,
-            name: cleanName,
-            fatherName: cleanFather || undefined,
-            mobileNumber: normalizedMobile,
-            farmerCode: cleanCode || undefined,
-          },
-          farmers
-        ),
-      createdAt: (input as CreateHistoricalFarmerInput).createdAt || now,
-      updatedAt: (input as CreateHistoricalFarmerInput).updatedAt || now,
-    };
-
-    // 6. Persist
-    // In case of an ID collision (rare), update existing
-    const existingIdx = farmers.findIndex(f => f.id === newFarmer.id);
-    if (existingIdx >= 0) {
-      farmers[existingIdx] = newFarmer;
-    } else {
-      farmers.unshift(newFarmer);
-    }
-
-    await persistFarmers(farmers);
-    return newFarmer;
-  });
+  return withWriteLock(() => createFarmerUnlocked(input, options));
 };
 
 // ─── Farmer Update ───────────────────────────────────────────────────────────
@@ -1241,13 +1349,14 @@ export const getFarmerTicketSummary = async (farmerId: string): Promise<FarmerTi
       for (const t of tickets) {
         const isParchi = t.parchiFarmerId === farmerId || (!t.parchiFarmerId && t.farmerId === farmerId);
         const isCaneOwner = t.caneOwnerFarmerId === farmerId;
+        const ticketWithSeason = t.seasonId ? t : { ...t, seasonId: season.id };
 
         if (isParchi) {
-          parchiTickets.push(t);
+          parchiTickets.push(ticketWithSeason);
           totalQuantity += Number(t.quantity) || 0;
         }
         if (isCaneOwner) {
-          caneOwnerTickets.push(t);
+          caneOwnerTickets.push(ticketWithSeason);
         }
       }
     } catch {
@@ -1279,8 +1388,8 @@ export const separateFarmer = async (
     const originalFarmer = await getFarmerById(sourceFarmerId);
     if (!originalFarmer) throw new Error('मूल किसान नहीं मिला।');
 
-    // Create new separate farmer record
-    const newFarmer = await createFarmer(newFarmerInput);
+    // Create new separate farmer record using unlocked helper (already inside withWriteLock)
+    const newFarmer = await createFarmerUnlocked(newFarmerInput);
     const targetTicketIds = new Set(ticketIdsToDetach);
     let detachedCount = 0;
 
@@ -1481,59 +1590,112 @@ export const mergeFarmers = async (
 export const ensureAppOwnerFarmerId = async (
   profile: FarmerProfile
 ): Promise<FarmerProfile> => {
-  if (profile.farmerId) {
-    const existing = await getFarmerById(profile.farmerId);
-    if (existing) return profile;
+  let storedProfile: FarmerProfile | null = null;
+  try {
+    const raw = await AsyncStorage.getItem('@farmer_profile');
+    if (raw) storedProfile = JSON.parse(raw);
+  } catch {
+    storedProfile = null;
   }
 
-  const cleanName = profile.name?.trim();
-  if (!cleanName) return profile;
+  const workingProfile: FarmerProfile = {
+    ...(storedProfile || {}),
+    ...profile,
+    farmerId: profile.farmerId || storedProfile?.farmerId || undefined,
+    fatherName:
+      profile.fatherName !== undefined ? profile.fatherName : storedProfile?.fatherName,
+    society: profile.society !== undefined ? profile.society : storedProfile?.society,
+    phone: profile.phone !== undefined ? profile.phone : storedProfile?.phone,
+  };
+
+  if (workingProfile.farmerId) {
+    const existing = await getFarmerById(workingProfile.farmerId);
+    if (existing) {
+      // Ensure @farmer_profile on disk retains the merged farmerId + metadata
+      if (!storedProfile?.farmerId || storedProfile.farmerId !== workingProfile.farmerId) {
+        try {
+          await AsyncStorage.setItem('@farmer_profile', JSON.stringify(workingProfile));
+        } catch {
+          // Ignore
+        }
+      }
+      return workingProfile;
+    }
+  }
+
+  const cleanName = workingProfile.name?.trim();
+  if (!cleanName) return workingProfile;
 
   const farmers = await getAllFarmers();
-  let found = profile.farmer_code
-    ? farmers.find(
-        f =>
-          f.farmerCode &&
-          f.farmerCode.trim().toLowerCase() === profile.farmer_code.trim().toLowerCase()
-      )
+  const normName = cleanName.toLowerCase();
+  const normFather = workingProfile.fatherName?.trim().toLowerCase() || '';
+  const normCode = workingProfile.farmer_code?.trim().toLowerCase() || '';
+  const normProfileMobile = normalizeIndianMobile(workingProfile.phone);
+
+  // 1. Mobile number is globally unique across Farmer IDs (never use farmerCode alone)
+  let found: Farmer | undefined = normProfileMobile
+    ? farmers.find(f => f.mobileNumber === normProfileMobile)
     : undefined;
 
+  // 2. Match by name (+ fatherName when available, using farmerCode only as a tie-breaker)
   if (!found) {
-    found = farmers.find(
-      f =>
-        f.name.trim().toLowerCase() === cleanName.toLowerCase() &&
-        (!profile.fatherName ||
-          (f.fatherName &&
-            f.fatherName.trim().toLowerCase() === profile.fatherName.trim().toLowerCase()))
-    );
+    const nameMatches = farmers.filter(f => {
+      if (f.name.trim().toLowerCase() !== normName) return false;
+      if (normFather && f.fatherName && f.fatherName.trim().toLowerCase() !== normFather) {
+        return false;
+      }
+      if (normCode && f.farmerCode && f.farmerCode.trim().toLowerCase() !== normCode) {
+        return false;
+      }
+      return true;
+    });
+
+    if (nameMatches.length === 1) {
+      found = nameMatches[0];
+    } else if (nameMatches.length > 1) {
+      found =
+        (normFather && normCode
+          ? nameMatches.find(
+              f =>
+                f.fatherName?.trim().toLowerCase() === normFather &&
+                f.farmerCode?.trim().toLowerCase() === normCode
+            )
+          : undefined) ||
+        (normCode
+          ? nameMatches.find(f => f.farmerCode?.trim().toLowerCase() === normCode)
+          : undefined) ||
+        (normFather
+          ? nameMatches.find(f => f.fatherName?.trim().toLowerCase() === normFather)
+          : undefined) ||
+        nameMatches[0];
+    }
   }
 
   if (found) {
-    profile.farmerId = found.id;
+    workingProfile.farmerId = found.id;
     try {
-      await AsyncStorage.setItem('@farmer_profile', JSON.stringify(profile));
+      await AsyncStorage.setItem('@farmer_profile', JSON.stringify(workingProfile));
     } catch {
       // Ignore
     }
-    return profile;
+    return workingProfile;
   }
 
   // Create a record for the app owner in the Central Farmer Directory
   try {
-    const normProfileMobile = normalizeIndianMobile(profile.phone);
     const created = await createFarmer(
       {
         name: cleanName,
-        fatherName: profile.fatherName?.trim() || '',
+        fatherName: workingProfile.fatherName?.trim() || '',
         mobileNumber: normProfileMobile || undefined,
-        farmerCode: profile.farmer_code?.trim() || undefined,
-        society: profile.society?.trim() || undefined,
+        farmerCode: workingProfile.farmer_code?.trim() || undefined,
+        society: workingProfile.society?.trim() || undefined,
       },
       { isHistorical: true }
     );
-    profile.farmerId = created.id;
+    workingProfile.farmerId = created.id;
     try {
-      await AsyncStorage.setItem('@farmer_profile', JSON.stringify(profile));
+      await AsyncStorage.setItem('@farmer_profile', JSON.stringify(workingProfile));
     } catch {
       // Ignore
     }
@@ -1541,7 +1703,7 @@ export const ensureAppOwnerFarmerId = async (
     console.warn('[ensureAppOwnerFarmerId] Failed to auto-create farmer record:', err);
   }
 
-  return profile;
+  return workingProfile;
 };
 
 // ─── Step 7: Backup & Restore Integration ─────────────────────────────────────

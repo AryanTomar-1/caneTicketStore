@@ -48,6 +48,7 @@ import {
   isValidDate,
   sanitizeFilterDate,
   compareDDMMYYYY,
+  parseDDMMYYYYTimestamp,
   todayFormatted,
   yesterdayFormatted,
   validateFilterDate,
@@ -69,10 +70,15 @@ import {
 } from '../../components/FarmerDirectoryModal';
 import {
   VoiceMicButton,
-  isVoiceMicButtonActive,
+  getVoiceLanguage,
+  claimVoiceSession,
+  isVoiceSessionOwner,
+  releaseVoiceSession,
+  stopVoiceSession,
   parseVoiceDate,
   parseVoiceNumber,
 } from '../../components/VoiceMicButton';
+import { matchesSearchQuery } from '../../utils/transliterate';
 import ProfileSidebar from '../../components/ProfileSidebar';
 import { useSeason } from '../../context/SeasonContext';
 import { useBackup } from '../../context/BackupContext';
@@ -245,14 +251,37 @@ export default function ExploreScreen(): React.ReactElement {
   const [millDateInput, setMillDateInput] = useState('');
   const [millDateError, setMillDateError] = useState('');
 
-  // ── Voice Search ──────────────────────────────────────────────────────────
+  // ── Voice Search & Live Filter Refs (prevent stale closures on refresh/edit/focus) ──
   const [isSearchListening, setIsSearchListening] = useState(false);
   const searchDebounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const ticketsRef = useRef<Ticket[]>(tickets);
+  const searchTextRef = useRef<string>(searchText);
+  const selectedNamesRef = useRef<string[]>(selectedNames);
+  const filterDateRef = useRef<string>(filterDate);
+  const selectedOwnersRef = useRef<string[]>(selectedOwners);
+  const filterPaymentStatusRef = useRef<'all' | 'paid' | 'pending'>(filterPaymentStatus);
+
+  ticketsRef.current = tickets;
+  searchTextRef.current = searchText;
+  selectedNamesRef.current = selectedNames;
+  filterDateRef.current = filterDate;
+  selectedOwnersRef.current = selectedOwners;
+  filterPaymentStatusRef.current = filterPaymentStatus;
+
+  useEffect(() => {
+    return () => {
+      if (searchDebounceTimer.current) {
+        clearTimeout(searchDebounceTimer.current);
+      }
+    };
+  }, []);
 
   // ── Load Data ──────────────────────────────────────────────────────────────
   const loadData = useCallback(async () => {
     try {
       const data = await getTicketsBySeason(selectedSeason);
+      ticketsRef.current = data;
       setTickets(data);
       const names = [...new Set(data.map(t => t.name))].sort();
       setUniqueNames(names);
@@ -266,11 +295,11 @@ export default function ExploreScreen(): React.ReactElement {
 
       applyAllFilters(
         data,
-        searchText,
-        selectedNames,
-        filterDate,
-        selectedOwners,
-        filterPaymentStatus,
+        searchTextRef.current,
+        selectedNamesRef.current,
+        filterDateRef.current,
+        selectedOwnersRef.current,
+        filterPaymentStatusRef.current,
         s
       );
     } catch (e) {
@@ -287,6 +316,7 @@ export default function ExploreScreen(): React.ReactElement {
   // Handle incoming route params (e.g. from Home search)
   useEffect(() => {
     if (routeParams?.search) {
+      searchTextRef.current = routeParams.search;
       setSearchText(routeParams.search);
       handleSearchChange(routeParams.search, true);
     }
@@ -320,16 +350,16 @@ export default function ExploreScreen(): React.ReactElement {
       result = result.filter(t => names.includes(t.name));
     }
 
-    // 3. Search text (name, father, code, comment)
+    // 3. Search text (name, father, code, comment) — supports Hindi & English cross-script
     if (search.trim()) {
-      const q = search.trim().toLowerCase();
+      const q = search.trim();
       result = result.filter(
         t =>
-          t.name?.toLowerCase().includes(q) ||
-          t.fatherName?.toLowerCase().includes(q) ||
-          t.farmer_code?.toLowerCase().includes(q) ||
-          t.caneOwner?.toLowerCase().includes(q) ||
-          t.comment?.toLowerCase().includes(q)
+          matchesSearchQuery(t.name, q) ||
+          matchesSearchQuery(t.fatherName, q) ||
+          matchesSearchQuery(t.farmer_code, q) ||
+          matchesSearchQuery(t.caneOwner, q) ||
+          matchesSearchQuery(t.comment, q)
       );
     }
 
@@ -355,42 +385,45 @@ export default function ExploreScreen(): React.ReactElement {
       );
     }
 
-    // Sort newest first
+    // Sort newest first (using strict DD/MM/YYYY parsing; invalid dates sink safely without NaN)
     result.sort((a, b) => {
-      const parse = (d: string) => {
-        if (!d) return 0;
-        const [dd, mm, yyyy] = d.split('/');
-        return new Date(`${yyyy}-${mm}-${dd}`).getTime();
-      };
-      return parse(b.date) - parse(a.date);
+      const ta = parseDDMMYYYYTimestamp(a.date);
+      const tb = parseDDMMYYYYTimestamp(b.date);
+      if (ta !== null && tb !== null) {
+        if (tb !== ta) return tb - ta;
+        return (b.createdAt || '').localeCompare(a.createdAt || '');
+      }
+      if (ta === null && tb === null) return 0;
+      return ta === null ? 1 : -1;
     });
 
     setFiltered(result);
   };
 
   const handleSearchChange = (text: string, immediate = false) => {
+    searchTextRef.current = text;
     setSearchText(text);
     if (searchDebounceTimer.current) clearTimeout(searchDebounceTimer.current);
 
     if (immediate || !text.trim()) {
       applyAllFilters(
-        tickets,
+        ticketsRef.current,
         text,
-        selectedNames,
-        filterDate,
-        selectedOwners,
-        filterPaymentStatus,
+        selectedNamesRef.current,
+        filterDateRef.current,
+        selectedOwnersRef.current,
+        filterPaymentStatusRef.current,
         millSettingsRef.current
       );
     } else {
       searchDebounceTimer.current = setTimeout(() => {
         applyAllFilters(
-          tickets,
-          text,
-          selectedNames,
-          filterDate,
-          selectedOwners,
-          filterPaymentStatus,
+          ticketsRef.current,
+          searchTextRef.current,
+          selectedNamesRef.current,
+          filterDateRef.current,
+          selectedOwnersRef.current,
+          filterPaymentStatusRef.current,
           millSettingsRef.current
         );
       }, 300);
@@ -423,14 +456,16 @@ export default function ExploreScreen(): React.ReactElement {
       owners = selectedOwners;
     }
 
+    selectedOwnersRef.current = owners;
+    filterPaymentStatusRef.current = payStatus;
     setSelectedOwners(owners);
     setFilterPaymentStatus(payStatus);
 
     applyAllFilters(
-      tickets,
-      searchText,
-      selectedNames,
-      filterDate,
+      ticketsRef.current,
+      searchTextRef.current,
+      selectedNamesRef.current,
+      filterDateRef.current,
       owners,
       payStatus,
       millSettingsRef.current
@@ -438,6 +473,11 @@ export default function ExploreScreen(): React.ReactElement {
   };
 
   const clearAllFilters = () => {
+    searchTextRef.current = '';
+    selectedOwnersRef.current = [];
+    filterPaymentStatusRef.current = 'all';
+    filterDateRef.current = '';
+    selectedNamesRef.current = [];
     setSearchText('');
     setQuickFilter('all');
     setSelectedOwners([]);
@@ -446,7 +486,7 @@ export default function ExploreScreen(): React.ReactElement {
     setFilterDate('');
     setSelectedNames([]);
     setTempSelectedNames([]);
-    applyAllFilters(tickets, '', [], '', [], 'all', millSettingsRef.current);
+    applyAllFilters(ticketsRef.current, '', [], '', [], 'all', millSettingsRef.current);
     setShowFilterModal(false);
     setShowOwnerFilterModal(false);
     setShowFarmerFilterModal(false);
@@ -547,17 +587,38 @@ export default function ExploreScreen(): React.ReactElement {
   ]);
 
   // ── Speech Recognition for Search & Edit ───────────────────────────────────
+  const voiceSessionId = React.useId();
+
+  useEffect(() => {
+    if (!isFocused && isVoiceSessionOwner(voiceSessionId)) {
+      stopVoiceSession(voiceSessionId);
+      setIsSearchListening(false);
+      setActiveEditMicField(null);
+    }
+  }, [isFocused, voiceSessionId]);
+
+  useEffect(() => {
+    return () => {
+      if (isVoiceSessionOwner(voiceSessionId)) {
+        stopVoiceSession(voiceSessionId);
+      } else {
+        releaseVoiceSession(voiceSessionId);
+      }
+    };
+  }, [voiceSessionId]);
+
   useSpeechRecognitionEvent('start', () => {
-    if (!isFocused) return;
+    if (!isFocused || !isVoiceSessionOwner(voiceSessionId)) return;
     setIsSearchListening(true);
   });
   useSpeechRecognitionEvent('end', () => {
-    if (!isFocused) return;
+    if (!isVoiceSessionOwner(voiceSessionId)) return;
+    releaseVoiceSession(voiceSessionId);
     setIsSearchListening(false);
     setActiveEditMicField(null);
   });
   useSpeechRecognitionEvent('result', event => {
-    if (!isFocused || isVoiceMicButtonActive()) return;
+    if (!isFocused || !isVoiceSessionOwner(voiceSessionId)) return;
     const text = event.results[0]?.transcript ?? '';
     if (!text) return;
 
@@ -568,14 +629,15 @@ export default function ExploreScreen(): React.ReactElement {
     }
   });
   useSpeechRecognitionEvent('error', () => {
-    if (!isFocused) return;
+    if (!isVoiceSessionOwner(voiceSessionId)) return;
+    releaseVoiceSession(voiceSessionId);
     setIsSearchListening(false);
     setActiveEditMicField(null);
   });
 
   const toggleVoiceSearch = async () => {
-    if (isSearchListening) {
-      ExpoSpeechRecognitionModule.stop();
+    if (isVoiceSessionOwner(voiceSessionId) && isSearchListening) {
+      stopVoiceSession(voiceSessionId);
       setIsSearchListening(false);
       return;
     }
@@ -585,20 +647,25 @@ export default function ExploreScreen(): React.ReactElement {
         Alert.alert('माइक अनुमति', 'खोजने के लिए माइक की अनुमति दें।');
         return;
       }
+      claimVoiceSession(voiceSessionId, () => {
+        setIsSearchListening(false);
+        setActiveEditMicField(null);
+      });
       setActiveEditMicField(null);
       setIsSearchListening(true);
       await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-      ExpoSpeechRecognitionModule.start({ lang: 'hi-IN', interimResults: true });
+      ExpoSpeechRecognitionModule.start({ lang: getVoiceLanguage(), interimResults: true });
     } catch (e) {
       console.warn('STT error:', e);
+      releaseVoiceSession(voiceSessionId);
       setIsSearchListening(false);
     }
   };
 
   const startEditVoiceInput = async (field: 'code' | 'quantity' | 'comment') => {
     try {
-      if (isSearchListening) {
-        ExpoSpeechRecognitionModule.stop();
+      if (isVoiceSessionOwner(voiceSessionId) && isSearchListening) {
+        stopVoiceSession(voiceSessionId);
         setIsSearchListening(false);
         setActiveEditMicField(null);
         return;
@@ -608,12 +675,17 @@ export default function ExploreScreen(): React.ReactElement {
         Alert.alert('माइक अनुमति', 'बोलकर दर्ज करने के लिए माइक अनुमति दें।');
         return;
       }
+      claimVoiceSession(voiceSessionId, () => {
+        setIsSearchListening(false);
+        setActiveEditMicField(null);
+      });
       setActiveEditMicField(field);
       setIsSearchListening(true);
       await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-      ExpoSpeechRecognitionModule.start({ lang: 'hi-IN', interimResults: false });
+      ExpoSpeechRecognitionModule.start({ lang: getVoiceLanguage(), interimResults: false });
     } catch (e) {
       console.warn('Voice input error:', e);
+      releaseVoiceSession(voiceSessionId);
       setActiveEditMicField(null);
       setIsSearchListening(false);
     }
@@ -735,7 +807,8 @@ export default function ExploreScreen(): React.ReactElement {
   };
 
   // ── Delete ─────────────────────────────────────────────────────────────────
-  const handleDeleteTicket = (id: string, name: string) => {
+  const handleDeleteTicket = (id: string, name: string, ticketSeasonId?: string) => {
+    const targetSeason = ticketSeasonId || selectedSeason;
     Alert.alert(
       'पर्ची हटाएं',
       `क्या आप "${name}" की यह पर्ची हटाना चाहते हैं? यह क्रिया पूर्ववत नहीं की जा सकती।`,
@@ -746,8 +819,8 @@ export default function ExploreScreen(): React.ReactElement {
           style: 'destructive',
           onPress: async () => {
             try {
-              await deleteTicket(id);
-              enqueueDelete(id, selectedSeason || '').catch(() => {});
+              await deleteTicket(id, targetSeason);
+              enqueueDelete(id, targetSeason || '').catch(() => {});
               await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
               setShowDetailModal(false);
               setShowActionMenu(false);
@@ -978,7 +1051,14 @@ export default function ExploreScreen(): React.ReactElement {
     setIsSavingEdit(true);
 
     try {
-      const dup = await checkDuplicate(name.trim(), date.trim(), editTicket.id, editSelectedParchiFarmer.id);
+      const targetSeason = editTicket.seasonId || selectedSeason;
+      const dup = await checkDuplicate(
+        name.trim(),
+        date.trim(),
+        editTicket.id,
+        editSelectedParchiFarmer.id,
+        targetSeason
+      );
       if (dup) {
         Alert.alert('डुप्लीकेट', `"${name.trim()}" का ${date.trim()} को रिकॉर्ड पहले से मौजूद है।`);
         isSavingEditRef.current = false;
@@ -992,20 +1072,24 @@ export default function ExploreScreen(): React.ReactElement {
           ? (loggedInUserFarmerId || undefined)
           : editSelectedCaneOwnerFarmer?.id;
 
-      await updateTicket(editTicket.id, {
-        farmer_code: farmer_code.trim(),
-        farmerId: parchiFid,
-        parchiFarmerId: parchiFid,
-        caneOwnerFarmerId: caneOwnerFid,
-        name: name.trim(),
-        fatherName: fatherName.trim(),
-        caneOwner: caneOwner.trim(),
-        date: date.trim(),
-        quantity: qtyNum,
-        comment: comment.trim(),
-      });
+      await updateTicket(
+        editTicket.id,
+        {
+          farmer_code: farmer_code.trim(),
+          farmerId: parchiFid,
+          parchiFarmerId: parchiFid,
+          caneOwnerFarmerId: caneOwnerFid,
+          name: name.trim(),
+          fatherName: fatherName.trim(),
+          caneOwner: caneOwner.trim(),
+          date: date.trim(),
+          quantity: qtyNum,
+          comment: comment.trim(),
+        },
+        targetSeason
+      );
 
-      enqueueSave(editTicket.id, editTicket.seasonId || selectedSeason || '').catch(() => {});
+      enqueueSave(editTicket.id, targetSeason || '').catch(() => {});
       const updatedItem: Ticket = {
         ...editTicket,
         farmer_code: farmer_code.trim(),
@@ -1064,6 +1148,8 @@ export default function ExploreScreen(): React.ReactElement {
     setShowMillDateModal(false);
     loadData();
   };
+
+  const parchiKeyExtractor = useCallback((item: Ticket) => item.id, []);
 
   // ── Render Item (Matching Stitch E-Parchiyan card design) ─────────────────
   const renderParchiCard: ListRenderItem<Ticket> = ({ item, index }) => {
@@ -1542,8 +1628,13 @@ export default function ExploreScreen(): React.ReactElement {
       {/* ── 5. PARCHI CARDS LIST ── */}
       <FlatList
         data={filtered}
-        keyExtractor={item => item.id}
+        keyExtractor={parchiKeyExtractor}
         renderItem={renderParchiCard}
+        initialNumToRender={12}
+        maxToRenderPerBatch={10}
+        windowSize={7}
+        updateCellsBatchingPeriod={50}
+        removeClippedSubviews={Platform.OS === 'android'}
         contentContainerStyle={[
           styles.listContent,
           { paddingBottom: insets.bottom + 90 },
@@ -1609,7 +1700,7 @@ export default function ExploreScreen(): React.ReactElement {
 
               <Text style={styles.emptyTitle}>कोई किसान नहीं मिला</Text>
               <Text style={styles.emptyDesc}>
-                "{searchText}" के नाम से कोई खाता मौजूद नहीं है। कृपया किसान कोड या नाम दोबारा जांचें।
+                &ldquo;{searchText}&rdquo; के नाम से कोई खाता मौजूद नहीं है। कृपया किसान कोड या नाम दोबारा जांचें।
               </Text>
 
               <TouchableOpacity
@@ -1747,10 +1838,6 @@ export default function ExploreScreen(): React.ReactElement {
                       कांटा रसीद #{selectedTicketForDetail.farmer_code || selectedTicketForDetail.id.slice(-4)}
                     </Text>
                   </View>
-                  <Text style={styles.receiptMetaDot}>•</Text>
-                  <Text style={styles.receiptSubtext}>
-                    वाहन वजन: {(parseFloat(String(selectedTicketForDetail.quantity)) * 0.3).toFixed(2)} Q (शुद्ध वजन)
-                  </Text>
                 </View>
               </View>
 
@@ -1993,7 +2080,11 @@ export default function ExploreScreen(): React.ReactElement {
                 <TouchableOpacity
                   style={styles.detailDeleteActionButton}
                   onPress={() =>
-                    handleDeleteTicket(selectedTicketForDetail.id, selectedTicketForDetail.name)
+                    handleDeleteTicket(
+                      selectedTicketForDetail.id,
+                      selectedTicketForDetail.name,
+                      selectedTicketForDetail.seasonId
+                    )
                   }
                   activeOpacity={0.8}
                 >
@@ -2678,7 +2769,11 @@ export default function ExploreScreen(): React.ReactElement {
               style={[styles.actionMenuItem, { borderBottomWidth: 0 }]}
               onPress={() => {
                 if (selectedTicketForAction) {
-                  handleDeleteTicket(selectedTicketForAction.id, selectedTicketForAction.name);
+                  handleDeleteTicket(
+                    selectedTicketForAction.id,
+                    selectedTicketForAction.name,
+                    selectedTicketForAction.seasonId
+                  );
                 }
               }}
             >
@@ -2762,14 +2857,15 @@ export default function ExploreScreen(): React.ReactElement {
                   {filterDate.length > 0 && (
                     <TouchableOpacity
                       onPress={() => {
+                        filterDateRef.current = '';
                         setFilterDate('');
                         applyAllFilters(
-                          tickets,
-                          searchText,
-                          selectedNames,
+                          ticketsRef.current,
+                          searchTextRef.current,
+                          selectedNamesRef.current,
                           '',
-                          selectedOwners,
-                          filterPaymentStatus,
+                          selectedOwnersRef.current,
+                          filterPaymentStatusRef.current,
                           millSettingsRef.current
                         );
                       }}
@@ -2792,16 +2888,17 @@ export default function ExploreScreen(): React.ReactElement {
                     onChangeText={t => {
                       // Do NOT auto-insert slashes; accept digits and manual slash
                       const clean = t.replace(/[^\d/]/g, '').slice(0, 10);
+                      filterDateRef.current = clean;
                       setFilterDate(clean);
                       const val = validateFilterDate(clean);
                       if (val.isValid) {
                         applyAllFilters(
-                          tickets,
-                          searchText,
-                          selectedNames,
+                          ticketsRef.current,
+                          searchTextRef.current,
+                          selectedNamesRef.current,
                           clean,
-                          selectedOwners,
-                          filterPaymentStatus,
+                          selectedOwnersRef.current,
+                          filterPaymentStatusRef.current,
                           millSettingsRef.current
                         );
                       }
@@ -2815,16 +2912,17 @@ export default function ExploreScreen(): React.ReactElement {
                     onResult={t => {
                       const parsed = parseVoiceDate(t) || t.replace(/[^\d/]/g, '').slice(0, 10);
                       if (parsed) {
+                        filterDateRef.current = parsed;
                         setFilterDate(parsed);
                         const val = validateFilterDate(parsed);
                         if (val.isValid) {
                           applyAllFilters(
-                            tickets,
-                            searchText,
-                            selectedNames,
+                            ticketsRef.current,
+                            searchTextRef.current,
+                            selectedNamesRef.current,
                             parsed,
-                            selectedOwners,
-                            filterPaymentStatus,
+                            selectedOwnersRef.current,
+                            filterPaymentStatusRef.current,
                             millSettingsRef.current
                           );
                         }
@@ -2858,14 +2956,15 @@ export default function ExploreScreen(): React.ReactElement {
                     style={styles.quickDateChip}
                     onPress={() => {
                       const d = todayFormatted();
+                      filterDateRef.current = d;
                       setFilterDate(d);
                       applyAllFilters(
-                        tickets,
-                        searchText,
-                        selectedNames,
+                        ticketsRef.current,
+                        searchTextRef.current,
+                        selectedNamesRef.current,
                         d,
-                        selectedOwners,
-                        filterPaymentStatus,
+                        selectedOwnersRef.current,
+                        filterPaymentStatusRef.current,
                         millSettingsRef.current
                       );
                     }}
@@ -2876,14 +2975,15 @@ export default function ExploreScreen(): React.ReactElement {
                     style={styles.quickDateChip}
                     onPress={() => {
                       const d = yesterdayFormatted();
+                      filterDateRef.current = d;
                       setFilterDate(d);
                       applyAllFilters(
-                        tickets,
-                        searchText,
-                        selectedNames,
+                        ticketsRef.current,
+                        searchTextRef.current,
+                        selectedNamesRef.current,
                         d,
-                        selectedOwners,
-                        filterPaymentStatus,
+                        selectedOwnersRef.current,
+                        filterPaymentStatusRef.current,
                         millSettingsRef.current
                       );
                     }}
@@ -2997,7 +3097,7 @@ export default function ExploreScreen(): React.ReactElement {
                 availableOwners
                   .filter(item =>
                     !ownerSearchText.trim() ||
-                    item.owner.toLowerCase().includes(ownerSearchText.trim().toLowerCase())
+                    matchesSearchQuery(item.owner, ownerSearchText.trim())
                   )
                   .map(item => {
                     const isSelected = tempSelectedOwners.includes(item.owner);
@@ -3046,15 +3146,16 @@ export default function ExploreScreen(): React.ReactElement {
                 style={styles.sheetApplyBtn}
                 onPress={() => {
                   Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+                  selectedOwnersRef.current = tempSelectedOwners;
                   setSelectedOwners(tempSelectedOwners);
                   setQuickFilter(tempSelectedOwners.length > 0 ? 'dusro' : 'all');
                   applyAllFilters(
-                    tickets,
-                    searchText,
-                    selectedNames,
-                    filterDate,
+                    ticketsRef.current,
+                    searchTextRef.current,
+                    selectedNamesRef.current,
+                    filterDateRef.current,
                     tempSelectedOwners,
-                    filterPaymentStatus,
+                    filterPaymentStatusRef.current,
                     millSettingsRef.current
                   );
                   setShowOwnerFilterModal(false);
@@ -3160,11 +3261,11 @@ export default function ExploreScreen(): React.ReactElement {
                 availableFarmers
                   .filter(f => {
                     if (!farmerSearchText.trim()) return true;
-                    const q = farmerSearchText.trim().toLowerCase();
+                    const q = farmerSearchText.trim();
                     return (
-                      f.name.toLowerCase().includes(q) ||
-                      (f.fatherName && f.fatherName.toLowerCase().includes(q)) ||
-                      (f.farmer_code && f.farmer_code.toLowerCase().includes(q))
+                      matchesSearchQuery(f.name, q) ||
+                      matchesSearchQuery(f.fatherName, q) ||
+                      matchesSearchQuery(f.farmer_code, q)
                     );
                   })
                   .map(f => {
@@ -3224,14 +3325,15 @@ export default function ExploreScreen(): React.ReactElement {
                 style={styles.sheetApplyBtn}
                 onPress={() => {
                   Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+                  selectedNamesRef.current = tempSelectedNames;
                   setSelectedNames(tempSelectedNames);
                   applyAllFilters(
-                    tickets,
-                    searchText,
+                    ticketsRef.current,
+                    searchTextRef.current,
                     tempSelectedNames,
-                    filterDate,
-                    selectedOwners,
-                    filterPaymentStatus,
+                    filterDateRef.current,
+                    selectedOwnersRef.current,
+                    filterPaymentStatusRef.current,
                     millSettingsRef.current
                   );
                   setShowFarmerFilterModal(false);
@@ -3253,7 +3355,7 @@ export default function ExploreScreen(): React.ReactElement {
           <View style={styles.actionMenuCard}>
             <Text style={styles.actionMenuTitle}>मिल भुगतान कटऑफ तारीख</Text>
             <Text style={{ fontSize: 12, color: '#6B7280', marginBottom: 12 }}>
-              इस तारीख तक की पर्चियां 'भुगतान हो गया' दिखाई देंगी।
+              इस तारीख तक की पर्चियां &lsquo;भुगतान हो गया&rsquo; दिखाई देंगी।
             </Text>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
               <TextInput
