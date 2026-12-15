@@ -16,6 +16,18 @@ This is an [Expo](https://expo.dev) project created with [`create-expo-app`](htt
    npx expo start
    ```
 
+## CaneUP enquiry (development)
+
+The app's CaneUP enquiry screen uses the separate API in `backend/`. Configure
+`EXPO_PUBLIC_CANE_API_BASE_URL` in a local `.env` with the reachable backend
+URL. In one terminal, run `cd backend && npm install && npm run dev` to start
+the real adapter. In another, run `npm start` at the repository root to start
+the Expo app. The enquiry screen is under Profile → CaneUP किसान पूछताछ.
+
+For an Android emulator, use `http://10.0.2.2:4000`; for a physical phone,
+use the computer's LAN IP on the same Wi-Fi. A deployed app needs a public
+HTTPS backend URL.
+
 In the output, you'll find options to open the app in a
 
 - [development build](https://docs.expo.dev/develop/development-builds/introduction/)

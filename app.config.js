@@ -23,6 +23,7 @@ module.exports = ({ config }) => {
       ...config.extra,
       googleClientIdWeb: process.env.EXPO_PUBLIC_GOOGLE_CLIENT_ID_WEB || '',
       googleClientSecret: process.env.EXPO_PUBLIC_GOOGLE_CLIENT_SECRET || '',
+      caneApiBaseUrl: process.env.EXPO_PUBLIC_CANE_API_BASE_URL || '',
     },
   };
 };

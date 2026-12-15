@@ -326,6 +326,7 @@ function AppWithSetupGate() {
           <Stack.Screen name="expo-auth-session" options={{ headerShown: false }} />
           <Stack.Screen name="rate-payment-settings" options={{ headerShown: false }} />
           <Stack.Screen name="session-settings" options={{ headerShown: false }} />
+          <Stack.Screen name="cane-enquiry" options={{ headerShown: false }} />
           <Stack.Screen name="profile" options={{ headerShown: false }} />
           <Stack.Screen name="farmers" options={{ headerShown: false }} />
           <Stack.Screen name="farmer-detail" options={{ headerShown: false }} />
