@@ -595,6 +595,23 @@ export default function ProfileScreen(): React.ReactElement {
             </View>
             <Ionicons name="chevron-forward" size={18} color="#94A3B8" />
           </TouchableOpacity>
+
+          <View style={styles.settingDivider} />
+
+          <TouchableOpacity
+            style={styles.settingRow}
+            onPress={() => router.push('/cane-enquiry' as any)}
+            activeOpacity={0.7}
+          >
+            <View style={styles.settingIconBoxGreen}>
+              <Ionicons name="search-outline" size={20} color="#15803D" />
+            </View>
+            <View style={styles.settingTexts}>
+              <Text style={styles.settingTitle}>CaneUP किसान पूछताछ</Text>
+              <Text style={styles.settingSubtitle}>कैप्चा और UGC से सप्लाई विवरण देखें</Text>
+            </View>
+            <Ionicons name="chevron-forward" size={18} color="#94A3B8" />
+          </TouchableOpacity>
         </View>
 
         {/* 4. Other Information Section */}
@@ -854,8 +871,9 @@ export default function ProfileScreen(): React.ReactElement {
 
               <Text style={styles.privacyHeading}>2. कोई बाहरी सर्वर नहीं</Text>
               <Text style={styles.aboutText}>
-                Smart Kissan किसी भी तीसरे पक्ष के सर्वर पर आपका व्यक्तिगत गन्ना डेटा स्टोर
-                नहीं करता है।
+                ऐप आपके स्थानीय पर्ची रिकॉर्ड को किसी बाहरी सर्वर पर अपलोड नहीं करता। CaneUP
+                पूछताछ चुनने पर UGC और कैप्चा configured backend से CaneUP को भेजे जाते हैं;
+                backend केवल सत्र को अस्थायी रूप से रखता है और खोज परिणाम ऐप में सेव नहीं होता।
               </Text>
 
               <Text style={styles.privacyHeading}>3. Google Drive अनुमतियां</Text>
