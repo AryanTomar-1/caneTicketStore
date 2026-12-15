@@ -8,7 +8,7 @@ const path = require('path');
 
 const appJsonPath = path.join(__dirname, '..', 'app.json');
 const pkgJsonPath = path.join(__dirname, '..', 'package.json');
-const versionJsonPath = path.join(__dirname, '..', 'docs', 'version.json');
+const versionJsonPath = path.join(__dirname, '..', '..', 'docs', 'version.json');
 
 try {
   if (!fs.existsSync(appJsonPath)) {
